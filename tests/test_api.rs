@@ -14412,6 +14412,8 @@ fn test_regexp() {
 
   let subject = v8::String::new(scope, "abbbc").unwrap();
   let result = regexp.exec(scope, subject).unwrap();
+  assert!(!result.is_null());
+  let result: v8::Local<v8::Object> = result.try_into().unwrap();
 
   let full = result.get_index(scope, 0).unwrap();
   assert_eq!(full.to_rust_string_lossy(scope), "abbbc");
