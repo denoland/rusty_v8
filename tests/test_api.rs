@@ -676,7 +676,9 @@ fn string_write_v2_clamps_offset_and_null() {
   assert_eq!(buf[5], 0);
   assert!(buf[6..].iter().all(|&unit| unit == 0x5A5A));
 
-  // #2102: the NUL stays inside the caller's slice.
+  // #2102: the NUL stays inside the caller's slice. Each case starts
+  // from a fresh sentinel buffer; a later case must not observe an earlier
+  // write.
   let mut backing = [0x7777u16; 8];
   {
     let (buf, rest) = backing.split_at_mut(4);
@@ -684,12 +686,14 @@ fn string_write_v2_clamps_offset_and_null() {
     assert_eq!(buf, [u16::from(b'A'), u16::from(b'B'), u16::from(b'C'), 0]);
     assert_eq!(rest, &[0x7777u16; 4]);
   }
+  backing.fill(0x7777);
   {
     let (buf, rest) = backing.split_at_mut(1);
     s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
     assert_eq!(buf, &[0]);
     assert_eq!(rest, &[0x7777u16; 7]);
   }
+  backing.fill(0x7777);
   {
     let (buf, rest) = backing.split_at_mut(0);
     s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
@@ -703,12 +707,14 @@ fn string_write_v2_clamps_offset_and_null() {
     assert_eq!(buf, b"ABC\0");
     assert_eq!(rest, &[0x77u8; 4]);
   }
+  backing8.fill(0x77);
   {
     let (buf, rest) = backing8.split_at_mut(4);
     s.write_one_byte_v2(scope, 8, buf, v8::WriteFlags::kNullTerminate);
     assert_eq!(buf, b"IJK\0");
     assert_eq!(rest, &[0x77u8; 4]);
   }
+  backing8.fill(0x77);
   {
     let (buf, rest) = backing8.split_at_mut(0);
     s.write_one_byte_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
