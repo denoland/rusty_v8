@@ -635,6 +635,122 @@ fn test_string() {
 }
 
 #[test]
+fn string_write_v2_clamps_offset_and_null() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  let s = v8::String::new_from_one_byte(
+    scope,
+    b"ABCDEFGHIJKLMNOP",
+    v8::NewStringType::Normal,
+  )
+  .unwrap();
+
+  // #2100: offset must shrink the copy. A buffer the size of the whole
+  // string keeps the unread tail intact.
+  let mut buf = [0x5A5Au16; 16];
+  s.write_v2(scope, 8, &mut buf, v8::WriteFlags::empty());
+  assert_eq!(String::from_utf16(&buf[..8]).unwrap(), "IJKLMNOP");
+  assert!(buf[8..].iter().all(|&unit| unit == 0x5A5A));
+
+  let mut one = [0x77u8; 16];
+  s.write_one_byte_v2(scope, 8, &mut one, v8::WriteFlags::empty());
+  assert_eq!(&one[..8], b"IJKLMNOP");
+  assert!(one[8..].iter().all(|&unit| unit == 0x77));
+
+  // Offset past the end copies nothing. With kNullTerminate the clamped
+  // empty range still stores its NUL in the first slot.
+  let mut buf = [0x5A5Au16; 4];
+  s.write_v2(scope, 10_000, &mut buf, v8::WriteFlags::empty());
+  assert!(buf.iter().all(|&unit| unit == 0x5A5A));
+  s.write_v2(scope, 10_000, &mut buf, v8::WriteFlags::kNullTerminate);
+  assert_eq!(buf[0], 0);
+  assert!(buf[1..].iter().all(|&unit| unit == 0x5A5A));
+
+  // Spare room after the string is not consumed by the reserved NUL.
+  let hello = v8::String::new(scope, "hello").unwrap();
+  let mut buf = [0x5A5Au16; 8];
+  hello.write_v2(scope, 0, &mut buf, v8::WriteFlags::kNullTerminate);
+  assert_eq!(String::from_utf16(&buf[..5]).unwrap(), "hello");
+  assert_eq!(buf[5], 0);
+  assert!(buf[6..].iter().all(|&unit| unit == 0x5A5A));
+
+  // #2102: the NUL stays inside the caller's slice.
+  let mut backing = [0x7777u16; 8];
+  {
+    let (buf, rest) = backing.split_at_mut(4);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, [u16::from(b'A'), u16::from(b'B'), u16::from(b'C'), 0]);
+    assert_eq!(rest, &[0x7777u16; 4]);
+  }
+  {
+    let (buf, rest) = backing.split_at_mut(1);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, &[0]);
+    assert_eq!(rest, &[0x7777u16; 7]);
+  }
+  {
+    let (buf, rest) = backing.split_at_mut(0);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(rest, &[0x7777u16; 8]);
+  }
+
+  let mut backing8 = [0x77u8; 8];
+  {
+    let (buf, rest) = backing8.split_at_mut(4);
+    s.write_one_byte_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, b"ABC\0");
+    assert_eq!(rest, &[0x77u8; 4]);
+  }
+  {
+    let (buf, rest) = backing8.split_at_mut(4);
+    s.write_one_byte_v2(scope, 8, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, b"IJK\0");
+    assert_eq!(rest, &[0x77u8; 4]);
+  }
+  {
+    let (buf, rest) = backing8.split_at_mut(0);
+    s.write_one_byte_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(rest, &[0x77u8; 8]);
+  }
+
+  let mut uninit = [MaybeUninit::new(0x77u8); 8];
+  {
+    let (buf, _) = uninit.split_at_mut(4);
+    s.write_one_byte_uninit_v2(scope, 2, buf, v8::WriteFlags::kNullTerminate);
+  }
+  let uninit = uninit.map(|byte| unsafe { byte.assume_init() });
+  assert_eq!(&uninit, b"CDE\0\x77\x77\x77\x77");
+
+  let mut uninit = [MaybeUninit::new(0x77u8); 4];
+  {
+    let (buf, _) = uninit.split_at_mut(0);
+    s.write_one_byte_uninit_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+  }
+  let uninit = uninit.map(|byte| unsafe { byte.assume_init() });
+  assert_eq!(uninit, [0x77u8; 4]);
+
+  // UTF-16 offset, not a byte offset.
+  let dino = v8::String::new(scope, "\u{1f995}AB").unwrap();
+  let mut buf = [0x5A5Au16; 4];
+  dino.write_v2(scope, 1, &mut buf, v8::WriteFlags::empty());
+  assert_eq!(buf, [0xDD95, u16::from(b'A'), u16::from(b'B'), 0x5A5A]);
+
+  // #2100 probe B: a buffer the size of a large string, starting at the
+  // midpoint, must not read past the string.
+  let n = 1 << 18;
+  let data = vec![b'x'; n];
+  let long =
+    v8::String::new_from_one_byte(scope, &data, v8::NewStringType::Normal)
+      .unwrap();
+  let mut wide = vec![0x5A5Au16; n];
+  long.write_v2(scope, (n / 2) as u32, &mut wide, v8::WriteFlags::empty());
+  assert!(wide[..n / 2].iter().all(|&unit| unit == u16::from(b'x')));
+  assert!(wide[n / 2..].iter().all(|&unit| unit == 0x5A5A));
+}
+
+#[test]
 #[allow(clippy::float_cmp)]
 fn escapable_handle_scope() {
   let _setup_guard = setup::parallel_test();

@@ -645,12 +645,21 @@ impl String {
     flags: WriteFlags,
   ) {
     crate::handle::assert_locals_in_isolate(scope);
+    let nul = flags.contains(WriteFlags::kNullTerminate);
+    if nul && buffer.is_empty() {
+      return;
+    }
+    let string_len = self.length();
+    let offset = (offset as usize).min(string_len);
+    let length =
+      (string_len - offset).min(buffer.len() - usize::from(nul)) as u32;
+    let offset = offset as u32;
     unsafe {
       v8__String__Write_v2(
         self,
         scope.as_real_ptr(),
         offset,
-        self.length().min(buffer.len()) as _,
+        length,
         buffer.as_mut_ptr(),
         flags.bits(),
       )
@@ -668,12 +677,21 @@ impl String {
     flags: WriteFlags,
   ) {
     crate::handle::assert_locals_in_isolate(scope);
+    let nul = flags.contains(WriteFlags::kNullTerminate);
+    if nul && buffer.is_empty() {
+      return;
+    }
+    let string_len = self.length();
+    let offset = (offset as usize).min(string_len);
+    let length =
+      (string_len - offset).min(buffer.len() - usize::from(nul)) as u32;
+    let offset = offset as u32;
     unsafe {
       v8__String__WriteOneByte_v2(
         self,
         scope.as_real_ptr(),
         offset,
-        self.length().min(buffer.len()) as _,
+        length,
         buffer.as_mut_ptr(),
         flags.bits(),
       )
@@ -691,12 +709,21 @@ impl String {
     flags: WriteFlags,
   ) {
     crate::handle::assert_locals_in_isolate(scope);
+    let nul = flags.contains(WriteFlags::kNullTerminate);
+    if nul && buffer.is_empty() {
+      return;
+    }
+    let string_len = self.length();
+    let offset = (offset as usize).min(string_len);
+    let length =
+      (string_len - offset).min(buffer.len() - usize::from(nul)) as u32;
+    let offset = offset as u32;
     unsafe {
       v8__String__WriteOneByte_v2(
         self,
         scope.as_real_ptr(),
         offset,
-        self.length().min(buffer.len()) as _,
+        length,
         buffer.as_mut_ptr() as _,
         flags.bits(),
       )
