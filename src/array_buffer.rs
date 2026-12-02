@@ -486,14 +486,17 @@ impl BackingStore {
   pub fn is_resizable_by_user_javascript(&self) -> bool {
     unsafe { v8__BackingStore__IsResizableByUserJavaScript(self) }
   }
-}
 
-impl Deref for BackingStore {
-  type Target = [Cell<u8>];
-
-  /// Returns a [u8] slice refencing the data in the backing store.
+  /// Returns a `[Cell<u8>]` slice referencing the current data in the backing
+  /// store without checking whether it is resizable.
+  ///
+  /// # Safety
+  ///
+  /// If [`BackingStore::is_resizable_by_user_javascript`] is `true`, the caller
+  /// must ensure JavaScript cannot resize (shrink) this backing store for the
+  /// lifetime of the returned slice, as V8 uncommits freed pages in place.
   #[inline]
-  fn deref(&self) -> &Self::Target {
+  pub unsafe fn as_slice_unchecked(&self) -> &[Cell<u8>] {
     // We use a dangling pointer if `self.data()` returns None because it's UB
     // to create even an empty slice from a null pointer.
     let data = self
@@ -502,6 +505,26 @@ impl Deref for BackingStore {
       .cast::<Cell<u8>>();
     let len = self.byte_length();
     unsafe { slice::from_raw_parts(data.as_ptr(), len) }
+  }
+}
+
+impl Deref for BackingStore {
+  type Target = [Cell<u8>];
+
+  /// Returns a `[Cell<u8>]` slice referencing the data in the backing store.
+  ///
+  /// Returns an empty slice when
+  /// [`BackingStore::is_resizable_by_user_javascript`] is `true`, because
+  /// JavaScript can shrink a resizable `ArrayBuffer` in place while a borrowed
+  /// slice is still alive and uncommit its pages. Use
+  /// [`BackingStore::as_slice_unchecked`] when no JavaScript can execute for
+  /// the lifetime of the borrow.
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    if self.is_resizable_by_user_javascript() {
+      return &[];
+    }
+    unsafe { self.as_slice_unchecked() }
   }
 }
 
