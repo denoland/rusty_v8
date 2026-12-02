@@ -26,6 +26,7 @@ unsafe extern "C" {
     thread_pool_size: int,
     idle_task_support: bool,
     unprotected: bool,
+    wrap_page_allocator: bool,
     context: *mut std::ffi::c_void,
   ) -> *mut Platform;
   fn v8__Platform__DELETE(this: *mut Platform);
@@ -140,6 +141,33 @@ impl Drop for IdleTask {
   }
 }
 
+/// Memory permission levels passed to [`PlatformImpl`] page-allocator hooks,
+/// matching `v8::PageAllocator::Permission`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagePermission {
+  NoAccess = 0,
+  Read = 1,
+  ReadWrite = 2,
+  ReadWriteExecute = 3,
+  ReadExecute = 4,
+  NoAccessWillJitLater = 5,
+}
+
+impl PagePermission {
+  fn from_raw(raw: i32) -> Self {
+    match raw {
+      0 => Self::NoAccess,
+      1 => Self::Read,
+      2 => Self::ReadWrite,
+      3 => Self::ReadWriteExecute,
+      4 => Self::ReadExecute,
+      5 => Self::NoAccessWillJitLater,
+      _ => Self::NoAccess,
+    }
+  }
+}
+
 /// Trait for customizing platform behavior, following the same pattern as
 /// [`V8InspectorClientImpl`](crate::inspector::V8InspectorClientImpl).
 ///
@@ -227,6 +255,58 @@ pub trait PlatformImpl: Send + Sync {
   fn post_idle_task(&self, isolate_ptr: *mut std::ffi::c_void, task: IdleTask) {
     task.run(0.0);
   }
+
+  /// Return `true` to wrap `DefaultPlatform::GetPageAllocator()` and receive
+  /// [`on_allocate_pages`](Self::on_allocate_pages),
+  /// [`on_free_pages`](Self::on_free_pages),
+  /// [`on_release_pages`](Self::on_release_pages), and
+  /// [`on_set_permissions`](Self::on_set_permissions) callbacks.
+  ///
+  /// Defaults to `false` so platforms that only customize task scheduling
+  /// incur no page-allocator FFI overhead.
+  fn wrap_page_allocator(&self) -> bool {
+    false
+  }
+
+  /// Called before `PageAllocator::AllocatePages` delegates to V8's default
+  /// page allocator. Return `false` to reject the allocation (`nullptr`).
+  ///
+  /// If this returns `true` and the underlying allocator returns `nullptr`,
+  /// [`on_free_pages`](Self::on_free_pages) is called with `address = null`
+  /// and the same `length` so reservation counters stay balanced.
+  fn on_allocate_pages(
+    &self,
+    length: usize,
+    alignment: usize,
+    permissions: PagePermission,
+  ) -> bool {
+    true
+  }
+
+  /// Called after `PageAllocator::FreePages` succeeds (or with `address = null`
+  /// if an allowed `AllocatePages` call failed in the underlying allocator).
+  fn on_free_pages(&self, address: *mut std::ffi::c_void, length: usize) {}
+
+  /// Called after `PageAllocator::ReleasePages` succeeds, shrinking a mapping
+  /// from `length` to `new_length`.
+  fn on_release_pages(
+    &self,
+    address: *mut std::ffi::c_void,
+    length: usize,
+    new_length: usize,
+  ) {
+  }
+
+  /// Called before `PageAllocator::SetPermissions` delegates to V8's default
+  /// page allocator. Return `false` to reject the permission change.
+  fn on_set_permissions(
+    &self,
+    address: *mut std::ffi::c_void,
+    length: usize,
+    permissions: PagePermission,
+  ) -> bool {
+    true
+  }
 }
 
 // FFI callbacks called from C++ CustomPlatform/CustomTaskRunner.
@@ -292,6 +372,53 @@ unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__DROP(
   unsafe {
     let _ = Box::from_raw(context as *mut Box<dyn PlatformImpl>);
   }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnAllocatePages(
+  context: *mut std::ffi::c_void,
+  length: usize,
+  alignment: usize,
+  permissions: i32,
+) -> bool {
+  let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
+  imp.on_allocate_pages(
+    length,
+    alignment,
+    PagePermission::from_raw(permissions),
+  )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnFreePages(
+  context: *mut std::ffi::c_void,
+  address: *mut std::ffi::c_void,
+  length: usize,
+) {
+  let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
+  imp.on_free_pages(address, length);
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnReleasePages(
+  context: *mut std::ffi::c_void,
+  address: *mut std::ffi::c_void,
+  length: usize,
+  new_length: usize,
+) {
+  let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
+  imp.on_release_pages(address, length, new_length);
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnSetPermissions(
+  context: *mut std::ffi::c_void,
+  address: *mut std::ffi::c_void,
+  length: usize,
+  permissions: i32,
+) -> bool {
+  let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
+  imp.on_set_permissions(address, length, PagePermission::from_raw(permissions))
 }
 
 /// Returns a new instance of the default v8::Platform implementation.
@@ -453,6 +580,7 @@ impl Platform {
     unprotected: bool,
     platform_impl: impl PlatformImpl + 'static,
   ) -> UniqueRef<Self> {
+    let wrap_page_allocator = platform_impl.wrap_page_allocator();
     // Double-box: inner Box<dyn> is a fat pointer, outer Box gives us a
     // thin pointer we can pass through C++ void*.
     let boxed: Box<dyn PlatformImpl> = Box::new(platform_impl);
@@ -464,6 +592,7 @@ impl Platform {
         thread_pool_size as i32,
         idle_task_support,
         unprotected,
+        wrap_page_allocator,
         context,
       ))
     }
