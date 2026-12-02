@@ -10552,6 +10552,7 @@ fn run_with_rust_allocator() {
       allocate_uninitialized,
       free,
       drop,
+      max_allocation_size: None,
     };
   let count = Arc::new(AtomicUsize::new(0));
 
@@ -10610,6 +10611,91 @@ fn run_with_rust_allocator() {
     let result = script.run(scope).unwrap();
     assert_eq!(result.to_rust_string_lossy(scope), "OK");
   }
+}
+
+#[test]
+#[cfg(not(feature = "v8_enable_sandbox"))]
+fn run_with_rust_allocator_max_allocation_size() {
+  use std::ffi::c_void;
+  use std::mem::MaybeUninit;
+  use std::sync::Arc;
+  use std::sync::atomic::AtomicUsize;
+  use std::sync::atomic::Ordering;
+
+  const LIMIT: usize = 32 * 1024;
+
+  unsafe extern "C" fn allocate(limit: &AtomicUsize, n: usize) -> *mut c_void {
+    if n > limit.load(Ordering::Relaxed) {
+      return std::ptr::null_mut();
+    }
+    let store = vec![0u8; n].into_boxed_slice();
+    Box::into_raw(store) as *mut [u8] as *mut c_void
+  }
+  unsafe extern "C" fn allocate_uninitialized(
+    limit: &AtomicUsize,
+    n: usize,
+  ) -> *mut c_void {
+    if n > limit.load(Ordering::Relaxed) {
+      return std::ptr::null_mut();
+    }
+    let mut store: Vec<MaybeUninit<u8>> = Vec::with_capacity(n);
+    unsafe { store.set_len(n) };
+    Box::into_raw(store.into_boxed_slice()) as *mut [u8] as *mut c_void
+  }
+  unsafe extern "C" fn free(_limit: &AtomicUsize, data: *mut c_void, n: usize) {
+    let _ = unsafe {
+      Box::from_raw(std::ptr::slice_from_raw_parts_mut(data as *mut u8, n))
+    };
+  }
+  unsafe extern "C" fn drop(limit: *const AtomicUsize) {
+    unsafe { Arc::from_raw(limit) };
+  }
+  unsafe extern "C" fn max_allocation_size(limit: &AtomicUsize) -> usize {
+    limit.load(Ordering::Relaxed)
+  }
+
+  let vtable: &'static v8::RustAllocatorVtable<AtomicUsize> =
+    &v8::RustAllocatorVtable {
+      allocate,
+      allocate_uninitialized,
+      free,
+      drop,
+      max_allocation_size: Some(max_allocation_size),
+    };
+  let limit = Arc::new(AtomicUsize::new(LIMIT));
+
+  let _setup_guard = setup::parallel_test();
+  let create_params =
+    v8::CreateParams::default().array_buffer_allocator(unsafe {
+      v8::new_rust_allocator(Arc::into_raw(limit), vtable)
+    });
+  let isolate = &mut v8::Isolate::new(create_params);
+
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  assert!(v8::ArrayBuffer::maybe_new(scope, LIMIT).is_some());
+  assert!(v8::ArrayBuffer::maybe_new(scope, LIMIT + 1).is_none());
+
+  let source = v8::String::new(
+    scope,
+    r#"
+      const LIMIT = 32 * 1024;
+      new ArrayBuffer(LIMIT);
+      const rab = new ArrayBuffer(LIMIT / 2, { maxByteLength: LIMIT });
+      rab.resize(LIMIT);
+      let fixedRejected = false;
+      try { new ArrayBuffer(LIMIT + 1); } catch (e) { fixedRejected = e instanceof RangeError; }
+      let resizableRejected = false;
+      try { new ArrayBuffer(0, { maxByteLength: LIMIT + 1 }); } catch (e) { resizableRejected = e instanceof RangeError; }
+      fixedRejected && resizableRejected ? "OK" : "FAIL";
+    "#,
+  )
+  .unwrap();
+  let script = v8::Script::compile(scope, source, None).unwrap();
+  let result = script.run(scope).unwrap();
+  assert_eq!(result.to_rust_string_lossy(scope), "OK");
 }
 
 // Same as heap_limits()
