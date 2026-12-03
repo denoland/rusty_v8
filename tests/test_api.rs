@@ -10619,42 +10619,40 @@ fn run_with_rust_allocator_max_allocation_size() {
   use std::ffi::c_void;
   use std::mem::MaybeUninit;
   use std::sync::Arc;
-  use std::sync::atomic::AtomicUsize;
-  use std::sync::atomic::Ordering;
 
   const LIMIT: usize = 32 * 1024;
 
-  unsafe extern "C" fn allocate(limit: &AtomicUsize, n: usize) -> *mut c_void {
-    if n > limit.load(Ordering::Relaxed) {
+  unsafe extern "C" fn allocate(limit: &usize, n: usize) -> *mut c_void {
+    if n > *limit {
       return std::ptr::null_mut();
     }
     let store = vec![0u8; n].into_boxed_slice();
-    Box::into_raw(store) as *mut [u8] as *mut c_void
+    Box::into_raw(store) as *mut c_void
   }
   unsafe extern "C" fn allocate_uninitialized(
-    limit: &AtomicUsize,
+    limit: &usize,
     n: usize,
   ) -> *mut c_void {
-    if n > limit.load(Ordering::Relaxed) {
+    if n > *limit {
       return std::ptr::null_mut();
     }
     let mut store: Vec<MaybeUninit<u8>> = Vec::with_capacity(n);
     unsafe { store.set_len(n) };
     Box::into_raw(store.into_boxed_slice()) as *mut [u8] as *mut c_void
   }
-  unsafe extern "C" fn free(_limit: &AtomicUsize, data: *mut c_void, n: usize) {
+  unsafe extern "C" fn free(_limit: &usize, data: *mut c_void, n: usize) {
     let _ = unsafe {
       Box::from_raw(std::ptr::slice_from_raw_parts_mut(data as *mut u8, n))
     };
   }
-  unsafe extern "C" fn drop(limit: *const AtomicUsize) {
+  unsafe extern "C" fn drop(limit: *const usize) {
     unsafe { Arc::from_raw(limit) };
   }
-  unsafe extern "C" fn max_allocation_size(limit: &AtomicUsize) -> usize {
-    limit.load(Ordering::Relaxed)
+  unsafe extern "C" fn max_allocation_size(limit: &usize) -> usize {
+    *limit
   }
 
-  let vtable: &'static v8::RustAllocatorVtable<AtomicUsize> =
+  let vtable: &'static v8::RustAllocatorVtable<usize> =
     &v8::RustAllocatorVtable {
       allocate,
       allocate_uninitialized,
@@ -10662,7 +10660,7 @@ fn run_with_rust_allocator_max_allocation_size() {
       drop,
       max_allocation_size: Some(max_allocation_size),
     };
-  let limit = Arc::new(AtomicUsize::new(LIMIT));
+  let limit = Arc::new(LIMIT);
 
   let _setup_guard = setup::parallel_test();
   let create_params =

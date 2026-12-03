@@ -2426,7 +2426,9 @@ class RustAllocator : public v8::ArrayBuffer::Allocator {
 
   size_t MaxAllocationSize() const final {
     if (vtable->max_allocation_size != nullptr) {
-      return vtable->max_allocation_size(handle);
+      // V8 only DCHECKs this bound, so enforce it here.
+      return std::min(vtable->max_allocation_size(handle),
+                      v8::ArrayBuffer::kMaxByteLength);
     }
     return v8::ArrayBuffer::Allocator::MaxAllocationSize();
   }
