@@ -634,8 +634,33 @@ impl String {
     unsafe { v8__String__Utf8Length(self, scope.as_real_ptr()) as usize }
   }
 
+  /// Returns the clamped `(offset, length)` shared by [`Self::write_v2`],
+  /// [`Self::write_one_byte_v2`], and [`Self::write_one_byte_uninit_v2`].
+  ///
+  /// `None` when [`WriteFlags::kNullTerminate`] is set and the buffer is
+  /// empty: there is no slot for the terminator, so the caller does not write.
+  #[inline(always)]
+  fn clamped_write_range(
+    &self,
+    offset: u32,
+    buffer_len: usize,
+    flags: WriteFlags,
+  ) -> Option<(u32, u32)> {
+    let nul = flags.contains(WriteFlags::kNullTerminate);
+    if nul && buffer_len == 0 {
+      return None;
+    }
+    let string_len = self.length();
+    let offset = (offset as usize).min(string_len);
+    let length =
+      (string_len - offset).min(buffer_len - usize::from(nul)) as u32;
+    Some((offset as u32, length))
+  }
+
   /// Writes the contents of the string to an external buffer, as 16-bit
   /// (UTF-16) character codes.
+  ///
+  /// With [`WriteFlags::kNullTerminate`] and an empty buffer, this is a no-op.
   #[inline(always)]
   pub fn write_v2(
     &self,
@@ -645,15 +670,11 @@ impl String {
     flags: WriteFlags,
   ) {
     crate::handle::assert_locals_in_isolate(scope);
-    let nul = flags.contains(WriteFlags::kNullTerminate);
-    if nul && buffer.is_empty() {
+    let Some((offset, length)) =
+      self.clamped_write_range(offset, buffer.len(), flags)
+    else {
       return;
-    }
-    let string_len = self.length();
-    let offset = (offset as usize).min(string_len);
-    let length =
-      (string_len - offset).min(buffer.len() - usize::from(nul)) as u32;
-    let offset = offset as u32;
+    };
     unsafe {
       v8__String__Write_v2(
         self,
@@ -668,6 +689,8 @@ impl String {
 
   /// Writes the contents of the string to an external buffer, as one-byte
   /// (Latin-1) characters.
+  ///
+  /// With [`WriteFlags::kNullTerminate`] and an empty buffer, this is a no-op.
   #[inline(always)]
   pub fn write_one_byte_v2(
     &self,
@@ -677,15 +700,11 @@ impl String {
     flags: WriteFlags,
   ) {
     crate::handle::assert_locals_in_isolate(scope);
-    let nul = flags.contains(WriteFlags::kNullTerminate);
-    if nul && buffer.is_empty() {
+    let Some((offset, length)) =
+      self.clamped_write_range(offset, buffer.len(), flags)
+    else {
       return;
-    }
-    let string_len = self.length();
-    let offset = (offset as usize).min(string_len);
-    let length =
-      (string_len - offset).min(buffer.len() - usize::from(nul)) as u32;
-    let offset = offset as u32;
+    };
     unsafe {
       v8__String__WriteOneByte_v2(
         self,
@@ -700,6 +719,8 @@ impl String {
 
   /// Writes the contents of the string to an external [`MaybeUninit`] buffer, as one-byte
   /// (Latin-1) characters.
+  ///
+  /// With [`WriteFlags::kNullTerminate`] and an empty buffer, this is a no-op.
   #[inline(always)]
   pub fn write_one_byte_uninit_v2(
     &self,
@@ -709,15 +730,11 @@ impl String {
     flags: WriteFlags,
   ) {
     crate::handle::assert_locals_in_isolate(scope);
-    let nul = flags.contains(WriteFlags::kNullTerminate);
-    if nul && buffer.is_empty() {
+    let Some((offset, length)) =
+      self.clamped_write_range(offset, buffer.len(), flags)
+    else {
       return;
-    }
-    let string_len = self.length();
-    let offset = (offset as usize).min(string_len);
-    let length =
-      (string_len - offset).min(buffer.len() - usize::from(nul)) as u32;
-    let offset = offset as u32;
+    };
     unsafe {
       v8__String__WriteOneByte_v2(
         self,
