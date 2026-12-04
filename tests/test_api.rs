@@ -10622,20 +10622,16 @@ fn run_with_rust_allocator_max_allocation_size() {
 
   const LIMIT: usize = 32 * 1024;
 
-  unsafe extern "C" fn allocate(limit: &usize, n: usize) -> *mut c_void {
-    if n > *limit {
-      return std::ptr::null_mut();
-    }
+  // The allocation functions deliberately do not enforce the limit, so every
+  // rejection below must come from `max_allocation_size`.
+  unsafe extern "C" fn allocate(_limit: &usize, n: usize) -> *mut c_void {
     let store = vec![0u8; n].into_boxed_slice();
     Box::into_raw(store) as *mut c_void
   }
   unsafe extern "C" fn allocate_uninitialized(
-    limit: &usize,
+    _limit: &usize,
     n: usize,
   ) -> *mut c_void {
-    if n > *limit {
-      return std::ptr::null_mut();
-    }
     let mut store: Vec<MaybeUninit<u8>> = Vec::with_capacity(n);
     unsafe { store.set_len(n) };
     Box::into_raw(store.into_boxed_slice()) as *mut [u8] as *mut c_void
