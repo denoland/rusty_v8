@@ -257,13 +257,28 @@ pub trait PlatformImpl: Send + Sync {
   }
 
   /// Return `true` to wrap `DefaultPlatform::GetPageAllocator()` and receive
-  /// [`on_allocate_pages`](Self::on_allocate_pages),
-  /// [`on_free_pages`](Self::on_free_pages),
-  /// [`on_release_pages`](Self::on_release_pages), and
-  /// [`on_set_permissions`](Self::on_set_permissions) callbacks.
+  /// the page-allocator callbacks below.
   ///
-  /// Defaults to `false` so platforms that only customize task scheduling
-  /// incur no page-allocator FFI overhead.
+  /// Read once when the platform is created. Defaults to `false` so platforms
+  /// that only customize task scheduling incur no page-allocator FFI overhead.
+  ///
+  /// The page-allocator callbacks:
+  ///
+  /// - Run on arbitrary threads, including V8's background GC and compiler
+  ///   threads, possibly while V8 holds internal locks. Implementations must
+  ///   be fast, must not block, must not call into V8, and must not panic (a
+  ///   panic aborts the process).
+  /// - Observe the platform page allocator only. With the `v8_enable_sandbox`
+  ///   feature, `ArrayBuffer` and `WebAssembly.Memory` backing stores are
+  ///   reserved inside the sandbox through a separate allocator, so
+  ///   [`on_allocate_pages`](Self::on_allocate_pages) does not see them
+  ///   (though some permission changes on them are still reported).
+  /// - Report virtual reservations as well as committed memory. V8 commonly
+  ///   reserves large regions with [`PagePermission::NoAccess`] and commits
+  ///   parts of them later via
+  ///   [`on_set_permissions`](Self::on_set_permissions) /
+  ///   [`on_recommit_pages`](Self::on_recommit_pages), so caps based only on
+  ///   allocation length will reject ordinary workloads such as wasm memories.
   fn wrap_page_allocator(&self) -> bool {
     false
   }
@@ -271,41 +286,69 @@ pub trait PlatformImpl: Send + Sync {
   /// Called before `PageAllocator::AllocatePages` delegates to V8's default
   /// page allocator. Return `false` to reject the allocation (`nullptr`).
   ///
-  /// If this returns `true` and the underlying allocator returns `nullptr`,
-  /// [`on_free_pages`](Self::on_free_pages) is called with `address = null`
-  /// and the same `length` so reservation counters stay balanced.
+  /// Every call that returns `true` is followed by exactly one
+  /// [`on_pages_allocated`](Self::on_pages_allocated) call with the result.
   fn on_allocate_pages(
     &self,
-    length: usize,
-    alignment: usize,
-    permissions: PagePermission,
+    _length: usize,
+    _alignment: usize,
+    _permissions: PagePermission,
   ) -> bool {
     true
   }
 
-  /// Called after `PageAllocator::FreePages` succeeds (or with `address = null`
-  /// if an allowed `AllocatePages` call failed in the underlying allocator).
-  fn on_free_pages(&self, address: *mut std::ffi::c_void, length: usize) {}
+  /// Called after `PageAllocator::AllocatePages` returns, for allocations
+  /// permitted by [`on_allocate_pages`](Self::on_allocate_pages). `address` is
+  /// null if the underlying allocator failed.
+  fn on_pages_allocated(
+    &self,
+    _address: *mut std::ffi::c_void,
+    _length: usize,
+    _permissions: PagePermission,
+  ) {
+  }
+
+  /// Called after `PageAllocator::FreePages` succeeds.
+  fn on_free_pages(&self, _address: *mut std::ffi::c_void, _length: usize) {}
 
   /// Called after `PageAllocator::ReleasePages` succeeds, shrinking a mapping
   /// from `length` to `new_length`.
   fn on_release_pages(
     &self,
-    address: *mut std::ffi::c_void,
-    length: usize,
-    new_length: usize,
+    _address: *mut std::ffi::c_void,
+    _length: usize,
+    _new_length: usize,
   ) {
   }
 
   /// Called before `PageAllocator::SetPermissions` delegates to V8's default
   /// page allocator. Return `false` to reject the permission change.
+  ///
+  /// The previous permission of the range is not known to the page allocator
+  /// and is not reported.
   fn on_set_permissions(
     &self,
-    address: *mut std::ffi::c_void,
-    length: usize,
-    permissions: PagePermission,
+    _address: *mut std::ffi::c_void,
+    _length: usize,
+    _permissions: PagePermission,
   ) -> bool {
     true
+  }
+
+  /// Called before `PageAllocator::RecommitPages` delegates to V8's default
+  /// page allocator. Return `false` to reject recommitting the range.
+  fn on_recommit_pages(
+    &self,
+    _address: *mut std::ffi::c_void,
+    _length: usize,
+    _permissions: PagePermission,
+  ) -> bool {
+    true
+  }
+
+  /// Called after `PageAllocator::DecommitPages` succeeds. The range stays
+  /// reserved but is no longer backed by memory.
+  fn on_decommit_pages(&self, _address: *mut std::ffi::c_void, _length: usize) {
   }
 }
 
@@ -390,6 +433,21 @@ unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnAllocatePages(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnPagesAllocated(
+  context: *mut std::ffi::c_void,
+  address: *mut std::ffi::c_void,
+  length: usize,
+  permissions: i32,
+) {
+  let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
+  imp.on_pages_allocated(
+    address,
+    length,
+    PagePermission::from_raw(permissions),
+  );
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnFreePages(
   context: *mut std::ffi::c_void,
   address: *mut std::ffi::c_void,
@@ -419,6 +477,27 @@ unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnSetPermissions(
 ) -> bool {
   let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
   imp.on_set_permissions(address, length, PagePermission::from_raw(permissions))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnRecommitPages(
+  context: *mut std::ffi::c_void,
+  address: *mut std::ffi::c_void,
+  length: usize,
+  permissions: i32,
+) -> bool {
+  let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
+  imp.on_recommit_pages(address, length, PagePermission::from_raw(permissions))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn v8__Platform__CustomPlatform__BASE__OnDecommitPages(
+  context: *mut std::ffi::c_void,
+  address: *mut std::ffi::c_void,
+  length: usize,
+) {
+  let imp = unsafe { &*(context as *const Box<dyn PlatformImpl>) };
+  imp.on_decommit_pages(address, length);
 }
 
 /// Returns a new instance of the default v8::Platform implementation.

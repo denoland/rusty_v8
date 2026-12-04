@@ -3624,6 +3624,10 @@ bool v8__Platform__CustomPlatform__BASE__OnAllocatePages(void* context,
                                                          size_t length,
                                                          size_t alignment,
                                                          int permissions);
+void v8__Platform__CustomPlatform__BASE__OnPagesAllocated(void* context,
+                                                          void* address,
+                                                          size_t length,
+                                                          int permissions);
 void v8__Platform__CustomPlatform__BASE__OnFreePages(void* context,
                                                      void* address,
                                                      size_t length);
@@ -3635,6 +3639,13 @@ bool v8__Platform__CustomPlatform__BASE__OnSetPermissions(void* context,
                                                           void* address,
                                                           size_t length,
                                                           int permissions);
+bool v8__Platform__CustomPlatform__BASE__OnRecommitPages(void* context,
+                                                         void* address,
+                                                         size_t length,
+                                                         int permissions);
+void v8__Platform__CustomPlatform__BASE__OnDecommitPages(void* context,
+                                                         void* address,
+                                                         size_t length);
 }
 
 // FFI functions for running and deleting V8 tasks from Rust.
@@ -3704,16 +3715,10 @@ class CustomTaskRunner final : public v8::TaskRunner {
   v8::Isolate* isolate_;
 };
 
-// Platform subclass that wraps each isolate's TaskRunner to notify Rust
-// when foreground tasks are posted. Follows the inspector API pattern.
-//
-// NotifyIsolateShutdown is NOT intercepted here because it is not virtual
-// on DefaultPlatform — V8's free function does static_cast<DefaultPlatform*>
-// and calls it directly, bypassing any override. Isolate cleanup must be
-// handled on the Rust side (e.g. in the isolate's Drop impl).
 // PageAllocator wrapper that delegates to DefaultPlatform's PageAllocator while
-// forwarding AllocatePages / FreePages / ReleasePages / SetPermissions hooks to
-// Rust via PlatformImpl.
+// forwarding allocation, free, release, permission and commit changes to Rust
+// via PlatformImpl. These calls can come from any thread, including V8's
+// background GC and compiler threads.
 class CustomPageAllocator final : public v8::PageAllocator {
  public:
   CustomPageAllocator(v8::PageAllocator* inner, void* context)
@@ -3733,10 +3738,8 @@ class CustomPageAllocator final : public v8::PageAllocator {
       return nullptr;
     }
     void* ptr = inner_->AllocatePages(address, length, alignment, permissions);
-    if (ptr == nullptr) {
-      v8__Platform__CustomPlatform__BASE__OnFreePages(context_, nullptr,
-                                                      length);
-    }
+    v8__Platform__CustomPlatform__BASE__OnPagesAllocated(
+        context_, ptr, length, static_cast<int>(permissions));
     return ptr;
   }
 
@@ -3769,6 +3772,10 @@ class CustomPageAllocator final : public v8::PageAllocator {
 
   bool RecommitPages(void* address, size_t length,
                      Permission permissions) override {
+    if (!v8__Platform__CustomPlatform__BASE__OnRecommitPages(
+            context_, address, length, static_cast<int>(permissions))) {
+      return false;
+    }
     return inner_->RecommitPages(address, length, permissions);
   }
 
@@ -3777,7 +3784,12 @@ class CustomPageAllocator final : public v8::PageAllocator {
   }
 
   bool DecommitPages(void* address, size_t length) override {
-    return inner_->DecommitPages(address, length);
+    bool ok = inner_->DecommitPages(address, length);
+    if (ok) {
+      v8__Platform__CustomPlatform__BASE__OnDecommitPages(context_, address,
+                                                          length);
+    }
+    return ok;
   }
 
   bool SealPages(void* address, size_t length) override {
@@ -3805,6 +3817,13 @@ static_assert(static_cast<int>(v8::PageAllocator::kReadWriteExecute) == 3);
 static_assert(static_cast<int>(v8::PageAllocator::kReadExecute) == 4);
 static_assert(static_cast<int>(v8::PageAllocator::kNoAccessWillJitLater) == 5);
 
+// Platform subclass that wraps each isolate's TaskRunner to notify Rust
+// when foreground tasks are posted. Follows the inspector API pattern.
+//
+// NotifyIsolateShutdown is NOT intercepted here because it is not virtual
+// on DefaultPlatform — V8's free function does static_cast<DefaultPlatform*>
+// and calls it directly, bypassing any override. Isolate cleanup must be
+// handled on the Rust side (e.g. in the isolate's Drop impl).
 class CustomPlatform : public v8::platform::DefaultPlatform {
   using IdleTaskSupport = v8::platform::IdleTaskSupport;
 
