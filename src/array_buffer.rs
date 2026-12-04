@@ -490,11 +490,16 @@ impl BackingStore {
   /// Returns a `[Cell<u8>]` slice referencing the current data in the backing
   /// store without checking whether it is resizable.
   ///
+  /// The slice length is a snapshot of [`BackingStore::byte_length`] taken
+  /// when this is called; it does not follow later resizes.
+  ///
   /// # Safety
   ///
-  /// If this backing store belongs to a resizable (non-shared) `ArrayBuffer`,
-  /// the caller must ensure JavaScript cannot shrink it for the lifetime of the
-  /// returned slice, as V8 uncommits freed pages in place.
+  /// If this backing store is resizable and not shared (a resizable
+  /// `ArrayBuffer`, including one created with
+  /// `ArrayBuffer::new_resizable_backing_store`), the caller must ensure it is
+  /// not shrunk for the lifetime of the returned slice, as V8 uncommits freed
+  /// pages in place.
   #[inline]
   pub unsafe fn as_slice_unchecked(&self) -> &[Cell<u8>] {
     // We use a dangling pointer if `self.data()` returns None because it's UB
@@ -518,8 +523,14 @@ impl Deref for BackingStore {
   /// and uncommit their pages. Use [`BackingStore::as_slice_unchecked`] when no
   /// JavaScript can execute for the lifetime of the borrow.
   ///
+  /// Because of this, `len()` of the returned slice can differ from
+  /// [`BackingStore::byte_length`]; don't index the slice with lengths or
+  /// offsets obtained elsewhere.
+  ///
   /// Growable `SharedArrayBuffer`s can only grow, so the returned slice (sized
-  /// to the current length) stays valid and is returned as usual.
+  /// to the current length) stays in bounds and is returned as usual. As with
+  /// any shared backing store, other threads may write to the memory
+  /// concurrently.
   #[inline]
   fn deref(&self) -> &Self::Target {
     if self.is_resizable_by_user_javascript() && !self.is_shared() {
