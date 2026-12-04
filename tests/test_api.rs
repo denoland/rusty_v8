@@ -1140,6 +1140,41 @@ fn resizable_backing_store_deref() {
 }
 
 #[test]
+fn growable_shared_backing_store_deref() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let code = v8::String::new(
+    scope,
+    "globalThis.gsab = new SharedArrayBuffer(16, { maxByteLength: 1 << 20 }); gsab",
+  )
+  .unwrap();
+  let v = v8::Script::compile(scope, code, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  let sab: v8::Local<v8::SharedArrayBuffer> = v.try_into().unwrap();
+  let bs = sab.get_backing_store();
+  assert!(bs.is_shared());
+  assert!(bs.is_resizable_by_user_javascript());
+
+  // Growable SABs never shrink, so deref still exposes the current length.
+  let slice: &[std::cell::Cell<u8>] = &bs;
+  assert_eq!(slice.len(), 16);
+  slice[15].set(7);
+
+  let grow = v8::String::new(scope, "gsab.grow(1 << 20)").unwrap();
+  v8::Script::compile(scope, grow, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  assert_eq!(slice[15].get(), 7);
+}
+
+#[test]
 fn shared_array_buffer_allocator() {
   // v8 sandbox requires Platform to be initialized even for default allocator
   let _setup_guard = setup::parallel_test();
