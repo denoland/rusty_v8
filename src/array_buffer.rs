@@ -486,14 +486,22 @@ impl BackingStore {
   pub fn is_resizable_by_user_javascript(&self) -> bool {
     unsafe { v8__BackingStore__IsResizableByUserJavaScript(self) }
   }
-}
 
-impl Deref for BackingStore {
-  type Target = [Cell<u8>];
-
-  /// Returns a [u8] slice refencing the data in the backing store.
+  /// Returns a `[Cell<u8>]` slice referencing the current data in the backing
+  /// store without checking whether it is resizable.
+  ///
+  /// The slice length is a snapshot of [`BackingStore::byte_length`] taken
+  /// when this is called; it does not follow later resizes.
+  ///
+  /// # Safety
+  ///
+  /// If this backing store is resizable and not shared (a resizable
+  /// `ArrayBuffer`, including one created with
+  /// `ArrayBuffer::new_resizable_backing_store`), the caller must ensure it is
+  /// not shrunk for the lifetime of the returned slice, as V8 uncommits freed
+  /// pages in place.
   #[inline]
-  fn deref(&self) -> &Self::Target {
+  pub unsafe fn as_slice_unchecked(&self) -> &[Cell<u8>] {
     // We use a dangling pointer if `self.data()` returns None because it's UB
     // to create even an empty slice from a null pointer.
     let data = self
@@ -502,6 +510,33 @@ impl Deref for BackingStore {
       .cast::<Cell<u8>>();
     let len = self.byte_length();
     unsafe { slice::from_raw_parts(data.as_ptr(), len) }
+  }
+}
+
+impl Deref for BackingStore {
+  type Target = [Cell<u8>];
+
+  /// Returns a `[Cell<u8>]` slice referencing the data in the backing store.
+  ///
+  /// Returns an empty slice for resizable (non-shared) `ArrayBuffer`s, because
+  /// JavaScript can shrink them in place while a borrowed slice is still alive
+  /// and uncommit their pages. Use [`BackingStore::as_slice_unchecked`] when no
+  /// JavaScript can execute for the lifetime of the borrow.
+  ///
+  /// Because of this, `len()` of the returned slice can differ from
+  /// [`BackingStore::byte_length`]; don't index the slice with lengths or
+  /// offsets obtained elsewhere.
+  ///
+  /// Growable `SharedArrayBuffer`s can only grow, so the returned slice (sized
+  /// to the current length) stays in bounds and is returned as usual. As with
+  /// any shared backing store, other threads may write to the memory
+  /// concurrently.
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    if self.is_resizable_by_user_javascript() && !self.is_shared() {
+      return &[];
+    }
+    unsafe { self.as_slice_unchecked() }
   }
 }
 
