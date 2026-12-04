@@ -3743,22 +3743,17 @@ class CustomPageAllocator final : public v8::PageAllocator {
     return ptr;
   }
 
+  // Free and release are reported before unmapping, so another thread cannot
+  // be handed the same address (and report it as allocated) first.
   bool FreePages(void* address, size_t length) override {
-    bool ok = inner_->FreePages(address, length);
-    if (ok) {
-      v8__Platform__CustomPlatform__BASE__OnFreePages(context_, address,
-                                                      length);
-    }
-    return ok;
+    v8__Platform__CustomPlatform__BASE__OnFreePages(context_, address, length);
+    return inner_->FreePages(address, length);
   }
 
   bool ReleasePages(void* address, size_t length, size_t new_length) override {
-    bool ok = inner_->ReleasePages(address, length, new_length);
-    if (ok) {
-      v8__Platform__CustomPlatform__BASE__OnReleasePages(context_, address,
-                                                         length, new_length);
-    }
-    return ok;
+    v8__Platform__CustomPlatform__BASE__OnReleasePages(context_, address,
+                                                       length, new_length);
+    return inner_->ReleasePages(address, length, new_length);
   }
 
   bool SetPermissions(void* address, size_t length,
@@ -3817,6 +3812,22 @@ static_assert(static_cast<int>(v8::PageAllocator::kReadWriteExecute) == 3);
 static_assert(static_cast<int>(v8::PageAllocator::kReadExecute) == 4);
 static_assert(static_cast<int>(v8::PageAllocator::kNoAccessWillJitLater) == 5);
 
+// Owns the Rust PlatformImpl context and the page allocator wrapper.
+// CustomPlatform inherits from this before DefaultPlatform, so it is destroyed
+// after ~DefaultPlatform has joined the worker threads, which may still call
+// into the page allocator or the context while shutting down.
+struct CustomPlatformContext {
+  explicit CustomPlatformContext(void* context) : platform_context_(context) {}
+
+  ~CustomPlatformContext() {
+    custom_page_allocator_.reset();
+    v8__Platform__CustomPlatform__BASE__DROP(platform_context_);
+  }
+
+  void* platform_context_;
+  std::unique_ptr<CustomPageAllocator> custom_page_allocator_;
+};
+
 // Platform subclass that wraps each isolate's TaskRunner to notify Rust
 // when foreground tasks are posted. Follows the inspector API pattern.
 //
@@ -3824,29 +3835,28 @@ static_assert(static_cast<int>(v8::PageAllocator::kNoAccessWillJitLater) == 5);
 // on DefaultPlatform — V8's free function does static_cast<DefaultPlatform*>
 // and calls it directly, bypassing any override. Isolate cleanup must be
 // handled on the Rust side (e.g. in the isolate's Drop impl).
-class CustomPlatform : public v8::platform::DefaultPlatform {
+class CustomPlatform : private CustomPlatformContext,
+                       public v8::platform::DefaultPlatform {
   using IdleTaskSupport = v8::platform::IdleTaskSupport;
 
  public:
   CustomPlatform(int thread_pool_size, IdleTaskSupport idle_task_support,
                  bool unprotected, bool wrap_page_allocator, void* context)
-      : DefaultPlatform(thread_pool_size, idle_task_support),
-        unprotected_(unprotected),
-        context_(context) {
+      : CustomPlatformContext(context),
+        DefaultPlatform(thread_pool_size, idle_task_support),
+        unprotected_(unprotected) {
     if (wrap_page_allocator) {
       if (v8::PageAllocator* inner = DefaultPlatform::GetPageAllocator()) {
-        page_allocator_ = std::make_unique<CustomPageAllocator>(inner, context);
+        custom_page_allocator_ =
+            std::make_unique<CustomPageAllocator>(inner, context);
       }
     }
   }
 
-  // SAFETY: The platform is single-owner (via unique_ptr). The destructor
-  // runs after all isolates have been disposed and no more task runner
-  // callbacks can fire, so DROP does not race with other callbacks.
-  ~CustomPlatform() override {
-    page_allocator_.reset();
-    v8__Platform__CustomPlatform__BASE__DROP(context_);
-  }
+  // SAFETY: The platform is single-owner (via unique_ptr). DROP runs in
+  // ~CustomPlatformContext, after ~DefaultPlatform has joined the worker
+  // threads, so it does not race with task runner or page allocator callbacks.
+  ~CustomPlatform() override = default;
 
   std::shared_ptr<v8::TaskRunner> GetForegroundTaskRunner(
       v8::Isolate* isolate, v8::TaskPriority priority) override {
@@ -3858,8 +3868,8 @@ class CustomPlatform : public v8::platform::DefaultPlatform {
       auto runner = it->second.lock();
       if (runner) return runner;
     }
-    auto custom =
-        std::make_shared<CustomTaskRunner>(original, context_, isolate);
+    auto custom = std::make_shared<CustomTaskRunner>(
+        original, platform_context_, isolate);
     runners_[key] = custom;
     return custom;
   }
@@ -3874,14 +3884,12 @@ class CustomPlatform : public v8::platform::DefaultPlatform {
   }
 
   v8::PageAllocator* GetPageAllocator() override {
-    if (page_allocator_) return page_allocator_.get();
+    if (custom_page_allocator_) return custom_page_allocator_.get();
     return DefaultPlatform::GetPageAllocator();
   }
 
  private:
   bool unprotected_;
-  void* context_;
-  std::unique_ptr<CustomPageAllocator> page_allocator_;
   std::mutex mutex_;
   // weak_ptr so runners are kept alive only while V8 holds a reference.
   // When V8 drops its shared_ptr (e.g. on isolate shutdown), the weak_ptr

@@ -272,7 +272,15 @@ pub trait PlatformImpl: Send + Sync {
   ///   feature, `ArrayBuffer` and `WebAssembly.Memory` backing stores are
   ///   reserved inside the sandbox through a separate allocator, so
   ///   [`on_allocate_pages`](Self::on_allocate_pages) does not see them
-  ///   (though some permission changes on them are still reported).
+  ///   (though some permission changes on them are still reported). With
+  ///   pointer compression, heap pages are carved out of a cage reservation
+  ///   and only show up as permission and decommit changes. Shared-memory
+  ///   mappings (`AllocateSharedPages`) and V8's virtual address space API
+  ///   bypass these hooks entirely, and `DiscardSystemPages` is not reported.
+  /// - May treat rejection as fatal. Returning `false` from a gating callback
+  ///   is only recoverable for `ArrayBuffer` / `WebAssembly.Memory` backing
+  ///   store reservations, which surface as a JS `RangeError`. Most other V8
+  ///   callers abort the process with an out-of-memory error.
   /// - Report virtual reservations as well as committed memory. V8 commonly
   ///   reserves large regions with [`PagePermission::NoAccess`] and commits
   ///   parts of them later via
@@ -308,11 +316,12 @@ pub trait PlatformImpl: Send + Sync {
   ) {
   }
 
-  /// Called after `PageAllocator::FreePages` succeeds.
+  /// Called just before `PageAllocator::FreePages` unmaps the range, so the
+  /// address cannot be handed out again before the free is reported.
   fn on_free_pages(&self, _address: *mut std::ffi::c_void, _length: usize) {}
 
-  /// Called after `PageAllocator::ReleasePages` succeeds, shrinking a mapping
-  /// from `length` to `new_length`.
+  /// Called just before `PageAllocator::ReleasePages` shrinks a mapping from
+  /// `length` to `new_length`.
   fn on_release_pages(
     &self,
     _address: *mut std::ffi::c_void,
@@ -324,8 +333,9 @@ pub trait PlatformImpl: Send + Sync {
   /// Called before `PageAllocator::SetPermissions` delegates to V8's default
   /// page allocator. Return `false` to reject the permission change.
   ///
-  /// The previous permission of the range is not known to the page allocator
-  /// and is not reported.
+  /// This is a gate, not a notification: the underlying call can still fail
+  /// after this returns `true`, and V8 may retry it. The previous permission
+  /// of the range is not known to the page allocator and is not reported.
   fn on_set_permissions(
     &self,
     _address: *mut std::ffi::c_void,
@@ -337,6 +347,9 @@ pub trait PlatformImpl: Send + Sync {
 
   /// Called before `PageAllocator::RecommitPages` delegates to V8's default
   /// page allocator. Return `false` to reject recommitting the range.
+  ///
+  /// Like [`on_set_permissions`](Self::on_set_permissions), this is a gate:
+  /// the underlying call can still fail after this returns `true`.
   fn on_recommit_pages(
     &self,
     _address: *mut std::ffi::c_void,

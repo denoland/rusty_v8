@@ -100,12 +100,17 @@ fn custom_platform_page_allocator_hooks() {
     #[cfg(not(feature = "v8_enable_sandbox"))]
     {
       const MAX: usize = 64 << 20;
+      // V8 reserves its (larger) code range when the isolate is created, so
+      // reset the counters to observe only the ArrayBuffer reservation.
+      stats.max_requested.store(0, Ordering::SeqCst);
+      stats.allocated.store(0, Ordering::SeqCst);
       eval(
         scope,
         "globalThis.rab = new ArrayBuffer(16, { maxByteLength: 64 << 20 })",
       )
       .unwrap();
       assert!(stats.max_requested.load(Ordering::SeqCst) >= MAX);
+      assert!(stats.max_requested.load(Ordering::SeqCst) < 2 * MAX);
       assert!(stats.allocated.load(Ordering::SeqCst) > 0);
 
       // Reject reservations at or above 1 GiB; the allocation surfaces in JS
