@@ -635,6 +635,128 @@ fn test_string() {
 }
 
 #[test]
+fn string_write_v2_clamps_offset_and_null() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  let s = v8::String::new_from_one_byte(
+    scope,
+    b"ABCDEFGHIJKLMNOP",
+    v8::NewStringType::Normal,
+  )
+  .unwrap();
+
+  // #2100: offset must shrink the copy. A buffer the size of the whole
+  // string keeps the unread tail intact.
+  let mut buf = [0x5A5Au16; 16];
+  s.write_v2(scope, 8, &mut buf, v8::WriteFlags::empty());
+  assert_eq!(String::from_utf16(&buf[..8]).unwrap(), "IJKLMNOP");
+  assert!(buf[8..].iter().all(|&unit| unit == 0x5A5A));
+
+  let mut one = [0x77u8; 16];
+  s.write_one_byte_v2(scope, 8, &mut one, v8::WriteFlags::empty());
+  assert_eq!(&one[..8], b"IJKLMNOP");
+  assert!(one[8..].iter().all(|&unit| unit == 0x77));
+
+  // Offset past the end copies nothing. With kNullTerminate the clamped
+  // empty range still stores its NUL in the first slot.
+  let mut buf = [0x5A5Au16; 4];
+  s.write_v2(scope, 10_000, &mut buf, v8::WriteFlags::empty());
+  assert!(buf.iter().all(|&unit| unit == 0x5A5A));
+  s.write_v2(scope, 10_000, &mut buf, v8::WriteFlags::kNullTerminate);
+  assert_eq!(buf[0], 0);
+  assert!(buf[1..].iter().all(|&unit| unit == 0x5A5A));
+
+  // Spare room after the string is not consumed by the reserved NUL.
+  let hello = v8::String::new(scope, "hello").unwrap();
+  let mut buf = [0x5A5Au16; 8];
+  hello.write_v2(scope, 0, &mut buf, v8::WriteFlags::kNullTerminate);
+  assert_eq!(String::from_utf16(&buf[..5]).unwrap(), "hello");
+  assert_eq!(buf[5], 0);
+  assert!(buf[6..].iter().all(|&unit| unit == 0x5A5A));
+
+  // #2102: the NUL stays inside the caller's slice. Each case starts
+  // from a fresh sentinel buffer; a later case must not observe an earlier
+  // write.
+  let mut backing = [0x7777u16; 8];
+  {
+    let (buf, rest) = backing.split_at_mut(4);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, [u16::from(b'A'), u16::from(b'B'), u16::from(b'C'), 0]);
+    assert_eq!(rest, &[0x7777u16; 4]);
+  }
+  backing.fill(0x7777);
+  {
+    let (buf, rest) = backing.split_at_mut(1);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, &[0]);
+    assert_eq!(rest, &[0x7777u16; 7]);
+  }
+  backing.fill(0x7777);
+  {
+    let (buf, rest) = backing.split_at_mut(0);
+    s.write_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(rest, &[0x7777u16; 8]);
+  }
+
+  let mut backing8 = [0x77u8; 8];
+  {
+    let (buf, rest) = backing8.split_at_mut(4);
+    s.write_one_byte_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, b"ABC\0");
+    assert_eq!(rest, &[0x77u8; 4]);
+  }
+  backing8.fill(0x77);
+  {
+    let (buf, rest) = backing8.split_at_mut(4);
+    s.write_one_byte_v2(scope, 8, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(buf, b"IJK\0");
+    assert_eq!(rest, &[0x77u8; 4]);
+  }
+  backing8.fill(0x77);
+  {
+    let (buf, rest) = backing8.split_at_mut(0);
+    s.write_one_byte_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+    assert_eq!(rest, &[0x77u8; 8]);
+  }
+
+  let mut uninit = [MaybeUninit::new(0x77u8); 8];
+  {
+    let (buf, _) = uninit.split_at_mut(4);
+    s.write_one_byte_uninit_v2(scope, 2, buf, v8::WriteFlags::kNullTerminate);
+  }
+  let uninit = uninit.map(|byte| unsafe { byte.assume_init() });
+  assert_eq!(&uninit, b"CDE\0\x77\x77\x77\x77");
+
+  let mut uninit = [MaybeUninit::new(0x77u8); 4];
+  {
+    let (buf, _) = uninit.split_at_mut(0);
+    s.write_one_byte_uninit_v2(scope, 0, buf, v8::WriteFlags::kNullTerminate);
+  }
+  let uninit = uninit.map(|byte| unsafe { byte.assume_init() });
+  assert_eq!(uninit, [0x77u8; 4]);
+
+  // UTF-16 offset, not a byte offset.
+  let dino = v8::String::new(scope, "\u{1f995}AB").unwrap();
+  let mut buf = [0x5A5Au16; 4];
+  dino.write_v2(scope, 1, &mut buf, v8::WriteFlags::empty());
+  assert_eq!(buf, [0xDD95, u16::from(b'A'), u16::from(b'B'), 0x5A5A]);
+
+  // #2100 probe B: a buffer the size of a large string, starting at the
+  // midpoint, must not read past the string.
+  let n = 1 << 18;
+  let data = vec![b'x'; n];
+  let long =
+    v8::String::new_from_one_byte(scope, &data, v8::NewStringType::Normal)
+      .unwrap();
+  let mut wide = vec![0x5A5Au16; n];
+  long.write_v2(scope, (n / 2) as u32, &mut wide, v8::WriteFlags::empty());
+  assert!(wide[..n / 2].iter().all(|&unit| unit == u16::from(b'x')));
+  assert!(wide[n / 2..].iter().all(|&unit| unit == 0x5A5A));
+}
+
+#[test]
 #[allow(clippy::float_cmp)]
 fn escapable_handle_scope() {
   let _setup_guard = setup::parallel_test();
@@ -1095,6 +1217,83 @@ fn backing_store_segfault() {
   array_buffer_allocator.assert_use_count_eq(2);
   drop(array_buffer_allocator);
   drop(shared_bs); // Error occurred here.
+}
+
+#[test]
+fn resizable_backing_store_deref() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let code = v8::String::new(
+    scope,
+    "globalThis.rab = new ArrayBuffer(1 << 20, { maxByteLength: 1 << 20 }); rab",
+  )
+  .unwrap();
+  let v = v8::Script::compile(scope, code, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  let ab: v8::Local<v8::ArrayBuffer> = v.try_into().unwrap();
+  let bs = ab.get_backing_store();
+  assert!(bs.is_resizable_by_user_javascript());
+  assert_eq!(bs.byte_length(), 1 << 20);
+
+  // Deref must not hand out a slice that can be invalidated by JS resize().
+  let slice: &[std::cell::Cell<u8>] = &bs;
+  assert!(slice.is_empty());
+
+  // as_slice_unchecked exposes the current length when no JS runs during the borrow.
+  {
+    let unchecked = unsafe { bs.as_slice_unchecked() };
+    assert_eq!(unchecked.len(), 1 << 20);
+    unchecked[0].set(42);
+  }
+
+  let shrink = v8::String::new(scope, "rab.resize(0)").unwrap();
+  v8::Script::compile(scope, shrink, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  assert_eq!(bs.byte_length(), 0);
+  assert!(slice.is_empty());
+}
+
+#[test]
+fn growable_shared_backing_store_deref() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let code = v8::String::new(
+    scope,
+    "globalThis.gsab = new SharedArrayBuffer(16, { maxByteLength: 1 << 20 }); gsab",
+  )
+  .unwrap();
+  let v = v8::Script::compile(scope, code, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  let sab: v8::Local<v8::SharedArrayBuffer> = v.try_into().unwrap();
+  let bs = sab.get_backing_store();
+  assert!(bs.is_shared());
+  assert!(bs.is_resizable_by_user_javascript());
+
+  // Growable SABs never shrink, so deref still exposes the current length.
+  let slice: &[std::cell::Cell<u8>] = &bs;
+  assert_eq!(slice.len(), 16);
+  slice[15].set(7);
+
+  let grow = v8::String::new(scope, "gsab.grow(1 << 20)").unwrap();
+  v8::Script::compile(scope, grow, None)
+    .unwrap()
+    .run(scope)
+    .unwrap();
+  assert_eq!(slice[15].get(), 7);
 }
 
 #[test]
@@ -10552,6 +10751,7 @@ fn run_with_rust_allocator() {
       allocate_uninitialized,
       free,
       drop,
+      max_allocation_size: None,
     };
   let count = Arc::new(AtomicUsize::new(0));
 
@@ -10610,6 +10810,85 @@ fn run_with_rust_allocator() {
     let result = script.run(scope).unwrap();
     assert_eq!(result.to_rust_string_lossy(scope), "OK");
   }
+}
+
+#[test]
+#[cfg(not(feature = "v8_enable_sandbox"))]
+fn run_with_rust_allocator_max_allocation_size() {
+  use std::ffi::c_void;
+  use std::mem::MaybeUninit;
+  use std::sync::Arc;
+
+  const LIMIT: usize = 32 * 1024;
+
+  // The allocation functions deliberately do not enforce the limit, so every
+  // rejection below must come from `max_allocation_size`.
+  unsafe extern "C" fn allocate(_limit: &usize, n: usize) -> *mut c_void {
+    let store = vec![0u8; n].into_boxed_slice();
+    Box::into_raw(store) as *mut c_void
+  }
+  unsafe extern "C" fn allocate_uninitialized(
+    _limit: &usize,
+    n: usize,
+  ) -> *mut c_void {
+    let mut store: Vec<MaybeUninit<u8>> = Vec::with_capacity(n);
+    unsafe { store.set_len(n) };
+    Box::into_raw(store.into_boxed_slice()) as *mut [u8] as *mut c_void
+  }
+  unsafe extern "C" fn free(_limit: &usize, data: *mut c_void, n: usize) {
+    let _ = unsafe {
+      Box::from_raw(std::ptr::slice_from_raw_parts_mut(data as *mut u8, n))
+    };
+  }
+  unsafe extern "C" fn drop(limit: *const usize) {
+    unsafe { Arc::from_raw(limit) };
+  }
+  unsafe extern "C" fn max_allocation_size(limit: &usize) -> usize {
+    *limit
+  }
+
+  let vtable: &'static v8::RustAllocatorVtable<usize> =
+    &v8::RustAllocatorVtable {
+      allocate,
+      allocate_uninitialized,
+      free,
+      drop,
+      max_allocation_size: Some(max_allocation_size),
+    };
+  let limit = Arc::new(LIMIT);
+
+  let _setup_guard = setup::parallel_test();
+  let create_params =
+    v8::CreateParams::default().array_buffer_allocator(unsafe {
+      v8::new_rust_allocator(Arc::into_raw(limit), vtable)
+    });
+  let isolate = &mut v8::Isolate::new(create_params);
+
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  assert!(v8::ArrayBuffer::maybe_new(scope, LIMIT).is_some());
+  assert!(v8::ArrayBuffer::maybe_new(scope, LIMIT + 1).is_none());
+
+  let source = v8::String::new(
+    scope,
+    r#"
+      const LIMIT = 32 * 1024;
+      new ArrayBuffer(LIMIT);
+      const rab = new ArrayBuffer(LIMIT / 2, { maxByteLength: LIMIT });
+      rab.resize(LIMIT);
+      let fixedRejected = false;
+      try { new ArrayBuffer(LIMIT + 1); } catch (e) { fixedRejected = e instanceof RangeError; }
+      let resizableRejected = false;
+      try { new ArrayBuffer(0, { maxByteLength: LIMIT + 1 }); } catch (e) { resizableRejected = e instanceof RangeError; }
+      fixedRejected && resizableRejected ? "OK" : "FAIL";
+    "#,
+  )
+  .unwrap();
+  let script = v8::Script::compile(scope, source, None).unwrap();
+  let result = script.run(scope).unwrap();
+  assert_eq!(result.to_rust_string_lossy(scope), "OK");
 }
 
 // Same as heap_limits()

@@ -2391,6 +2391,7 @@ struct RustAllocatorVtable {
   void* (*allocate_uninitialized)(void* handle, size_t length);
   void (*free)(void* handle, void* data, size_t length);
   void (*drop)(void* handle);
+  size_t (*max_allocation_size)(void* handle);
 };
 
 class RustAllocator : public v8::ArrayBuffer::Allocator {
@@ -2421,6 +2422,15 @@ class RustAllocator : public v8::ArrayBuffer::Allocator {
 
   void Free(void* data, size_t length) final {
     vtable->free(handle, data, length);
+  }
+
+  size_t MaxAllocationSize() const final {
+    if (vtable->max_allocation_size != nullptr) {
+      // V8 only DCHECKs this bound, so enforce it here.
+      return std::min(vtable->max_allocation_size(handle),
+                      v8::ArrayBuffer::kMaxByteLength);
+    }
+    return v8::ArrayBuffer::Allocator::MaxAllocationSize();
   }
 };
 
