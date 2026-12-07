@@ -210,20 +210,9 @@ jobs:
         with:
           fetch-depth: 10
 
-      # Submodules are fetched separately so the fetch can be retried: pinned
-      # commits are usually far behind their remote's tip, so git falls back to
-      # fetching them by hash, which intermittently fails with "shallow file has
-      # changed since we read it".
       - name: Clone submodules
         shell: bash
-        run: |
-          git submodule sync --recursive
-          for attempt in 1 2 3; do
-            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
-            echo "::warning::submodule update failed (attempt $attempt), retrying"
-            sleep $((attempt * 10))
-          done
-          exit 1
+        run: ./tools/clone_submodules.sh
 
       - name: Download tools/win
         if: runner.os == 'Windows'
@@ -505,17 +494,9 @@ jobs:
         with:
           fetch-depth: 10
 
-      # Fetched separately so it can be retried; see the build job.
       - name: Clone submodules
         shell: bash
-        run: |
-          git submodule sync --recursive
-          for attempt in 1 2 3; do
-            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
-            echo "::warning::submodule update failed (attempt $attempt), retrying"
-            sleep $((attempt * 10))
-          done
-          exit 1
+        run: ./tools/clone_submodules.sh
 
       - name: Install rust
         uses: dsherret/rust-toolchain-file@v1
@@ -604,17 +585,9 @@ jobs:
         with:
           fetch-depth: 10
 
-      # Fetched separately so it can be retried; see the build job.
       - name: Clone submodules
         shell: bash
-        run: |
-          git submodule sync --recursive
-          for attempt in 1 2 3; do
-            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
-            echo "::warning::submodule update failed (attempt $attempt), retrying"
-            sleep $((attempt * 10))
-          done
-          exit 1
+        run: ./tools/clone_submodules.sh
 
       - name: Download tools/win
         shell: bash
@@ -721,17 +694,9 @@ jobs:
         with:
           fetch-depth: 10
 
-      # Fetched separately so it can be retried; see the build job.
       - name: Clone submodules
         shell: bash
-        run: |
-          git submodule sync --recursive
-          for attempt in 1 2 3; do
-            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
-            echo "::warning::submodule update failed (attempt $attempt), retrying"
-            sleep $((attempt * 10))
-          done
-          exit 1
+        run: ./tools/clone_submodules.sh
 
       - uses: dsherret/rust-toolchain-file@v1
 
@@ -762,17 +727,9 @@ jobs:
         with:
           fetch-depth: 10
 
-      # Fetched separately so it can be retried; see the build job.
       - name: Clone submodules
         shell: bash
-        run: |
-          git submodule sync --recursive
-          for attempt in 1 2 3; do
-            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
-            echo "::warning::submodule update failed (attempt $attempt), retrying"
-            sleep $((attempt * 10))
-          done
-          exit 1
+        run: ./tools/clone_submodules.sh
 
       - name: Download tools/win
         shell: bash
