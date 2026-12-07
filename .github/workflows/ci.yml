@@ -209,15 +209,32 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 10
-          submodules: recursive
+
+      # Submodules are fetched separately so the fetch can be retried: pinned
+      # commits are usually far behind their remote's tip, so git falls back to
+      # fetching them by hash, which intermittently fails with "shallow file has
+      # changed since we read it".
+      - name: Clone submodules
+        shell: bash
+        run: |
+          git submodule sync --recursive
+          for attempt in 1 2 3; do
+            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
+            echo "::warning::submodule update failed (attempt $attempt), retrying"
+            sleep $((attempt * 10))
+          done
+          exit 1
 
       - name: Download tools/win
         if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir -p tools/win
-          curl -fL https://chromium.googlesource.com/chromium/src/tools/win/+archive/d72db9e3040567a7589e00c0ad7ddf25c3b070bc.tar.gz |
-            tar -xz -C tools/win
+          # Download to a file so a retried request can't corrupt the tar stream.
+          curl -fL --retry 5 --retry-delay 10 --retry-all-errors -o tools-win.tar.gz \
+            https://chromium.googlesource.com/chromium/src/tools/win/+archive/d72db9e3040567a7589e00c0ad7ddf25c3b070bc.tar.gz
+          tar -xzf tools-win.tar.gz -C tools/win
+          rm tools-win.tar.gz
 
       - name: Install rust
         uses: dsherret/rust-toolchain-file@v1
@@ -487,7 +504,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 10
-          submodules: recursive
+
+      # Fetched separately so it can be retried; see the build job.
+      - name: Clone submodules
+        shell: bash
+        run: |
+          git submodule sync --recursive
+          for attempt in 1 2 3; do
+            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
+            echo "::warning::submodule update failed (attempt $attempt), retrying"
+            sleep $((attempt * 10))
+          done
+          exit 1
 
       - name: Install rust
         uses: dsherret/rust-toolchain-file@v1
@@ -575,14 +603,28 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 10
-          submodules: recursive
+
+      # Fetched separately so it can be retried; see the build job.
+      - name: Clone submodules
+        shell: bash
+        run: |
+          git submodule sync --recursive
+          for attempt in 1 2 3; do
+            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
+            echo "::warning::submodule update failed (attempt $attempt), retrying"
+            sleep $((attempt * 10))
+          done
+          exit 1
 
       - name: Download tools/win
         shell: bash
         run: |
           mkdir -p tools/win
-          curl -fL https://chromium.googlesource.com/chromium/src/tools/win/+archive/d72db9e3040567a7589e00c0ad7ddf25c3b070bc.tar.gz |
-            tar -xz -C tools/win
+          # Download to a file so a retried request can't corrupt the tar stream.
+          curl -fL --retry 5 --retry-delay 10 --retry-all-errors -o tools-win.tar.gz \
+            https://chromium.googlesource.com/chromium/src/tools/win/+archive/d72db9e3040567a7589e00c0ad7ddf25c3b070bc.tar.gz
+          tar -xzf tools-win.tar.gz -C tools/win
+          rm tools-win.tar.gz
 
       - uses: dsherret/rust-toolchain-file@v1
 
@@ -678,7 +720,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 10
-          submodules: recursive
+
+      # Fetched separately so it can be retried; see the build job.
+      - name: Clone submodules
+        shell: bash
+        run: |
+          git submodule sync --recursive
+          for attempt in 1 2 3; do
+            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
+            echo "::warning::submodule update failed (attempt $attempt), retrying"
+            sleep $((attempt * 10))
+          done
+          exit 1
 
       - uses: dsherret/rust-toolchain-file@v1
 
@@ -708,14 +761,28 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 10
-          submodules: recursive
+
+      # Fetched separately so it can be retried; see the build job.
+      - name: Clone submodules
+        shell: bash
+        run: |
+          git submodule sync --recursive
+          for attempt in 1 2 3; do
+            git -c protocol.version=2 submodule update --init --force --depth=10 --recursive && exit 0
+            echo "::warning::submodule update failed (attempt $attempt), retrying"
+            sleep $((attempt * 10))
+          done
+          exit 1
 
       - name: Download tools/win
         shell: bash
         run: |
           mkdir -p tools/win
-          curl -fL https://chromium.googlesource.com/chromium/src/tools/win/+archive/d72db9e3040567a7589e00c0ad7ddf25c3b070bc.tar.gz |
-            tar -xz -C tools/win
+          # Download to a file so a retried request can't corrupt the tar stream.
+          curl -fL --retry 5 --retry-delay 10 --retry-all-errors -o tools-win.tar.gz \
+            https://chromium.googlesource.com/chromium/src/tools/win/+archive/d72db9e3040567a7589e00c0ad7ddf25c3b070bc.tar.gz
+          tar -xzf tools-win.tar.gz -C tools/win
+          rm tools-win.tar.gz
 
       - name: Install rust
         uses: dsherret/rust-toolchain-file@v1
