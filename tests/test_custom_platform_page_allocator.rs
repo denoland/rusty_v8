@@ -21,6 +21,41 @@ struct PageAllocatorPlatform {
 }
 
 impl v8::PlatformImpl for PageAllocatorPlatform {
+  // The default task hooks run tasks inline, which recurses forever on tasks
+  // that repost themselves (e.g. the memory reducer timer started by the GC
+  // retries below). Drop tasks instead, as test_custom_platform does.
+  fn post_task(&self, _isolate_ptr: *mut std::ffi::c_void, _task: v8::Task) {}
+
+  fn post_non_nestable_task(
+    &self,
+    _isolate_ptr: *mut std::ffi::c_void,
+    _task: v8::Task,
+  ) {
+  }
+
+  fn post_delayed_task(
+    &self,
+    _isolate_ptr: *mut std::ffi::c_void,
+    _task: v8::Task,
+    _delay_in_seconds: f64,
+  ) {
+  }
+
+  fn post_non_nestable_delayed_task(
+    &self,
+    _isolate_ptr: *mut std::ffi::c_void,
+    _task: v8::Task,
+    _delay_in_seconds: f64,
+  ) {
+  }
+
+  fn post_idle_task(
+    &self,
+    _isolate_ptr: *mut std::ffi::c_void,
+    _task: v8::IdleTask,
+  ) {
+  }
+
   fn wrap_page_allocator(&self) -> bool {
     true
   }
