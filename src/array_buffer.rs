@@ -201,6 +201,17 @@ pub struct RustAllocatorVtable<T> {
     unsafe extern "C" fn(handle: &T, len: usize) -> *mut c_void,
   pub free: unsafe extern "C" fn(handle: &T, data: *mut c_void, len: usize),
   pub drop: unsafe extern "C" fn(handle: *const T),
+  /// Optional override for `v8::ArrayBuffer::Allocator::MaxAllocationSize()`.
+  ///
+  /// When `Some`, V8 rejects fixed and resizable `ArrayBuffer` /
+  /// `SharedArrayBuffer` / `TypedArray` allocations above the returned byte
+  /// size. Values above `ArrayBuffer::MAX_BYTE_LENGTH` are clamped to it.
+  /// When `None`, V8's default (`ArrayBuffer::MAX_BYTE_LENGTH`) is used.
+  ///
+  /// The returned value must be constant for the lifetime of the allocator:
+  /// V8 caches it in some code paths and queries it in others, so changing it
+  /// at runtime leads to inconsistent limits.
+  pub max_allocation_size: Option<unsafe extern "C" fn(handle: &T) -> usize>,
 }
 
 impl Shared for Allocator {
@@ -310,6 +321,7 @@ fn test_rust_allocator() {
       allocate_uninitialized,
       free,
       drop,
+      max_allocation_size: None,
     };
   unsafe { new_rust_allocator(Arc::into_raw(retval.clone()), vtable) };
   assert_eq!(retval.load(Ordering::SeqCst), 42);
