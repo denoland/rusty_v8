@@ -3050,10 +3050,10 @@ const v8::RegExp* v8__RegExp__New(const v8::Context& context,
       v8::RegExp::New(ptr_to_local(&context), ptr_to_local(&pattern), flags));
 }
 
-const v8::Object* v8__RegExp__Exec(v8::RegExp& self, const v8::Context& context,
-                                   const v8::String& subject) {
+const v8::Value* v8__RegExp__Exec(v8::RegExp& self, const v8::Context& context,
+                                  const v8::String& subject) {
   return maybe_local_to_ptr(
-      self.Exec(ptr_to_local(&context), ptr_to_local(&subject)));
+      self.ExecV2(ptr_to_local(&context), ptr_to_local(&subject)));
 }
 
 // The largest value v8::RegExp::NewWithBacktrackLimit accepts. It ApiChecks
