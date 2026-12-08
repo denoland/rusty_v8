@@ -122,9 +122,9 @@ fn main() {
     false
   };
 
-  // Cargo likes to run multiple build scripts at once sometimes.
-  // Nothing that follows is safe to run multiple times at once,
-  // because we store everything in a parent directory of OUT_DIR.
+  // Cargo runs build scripts in parallel against a shared target/<profile>/
+  // directory. Only lock when OUT_DIR uses that shared Cargo layout; hermetic
+  // per-invocation OUT_DIR sandboxes never share output paths across builds.
   let _lockfile = acquire_lock();
 
   check_multi_cage_config();
@@ -153,21 +153,18 @@ fn main() {
   download_static_lib_binaries();
 }
 
-fn acquire_lock() -> LockFile {
-  let root = env::current_dir().unwrap();
-  let out_dir = env::var_os("OUT_DIR").unwrap();
-  let lockfilepath = root
-    .join(out_dir)
-    .parent()
-    .unwrap()
-    .parent()
-    .unwrap()
-    .join("v8.fslock");
+fn lockfile_path(out_dir: &Path, pkg_name: &str) -> Option<PathBuf> {
+  cargo_shared_build_dir(out_dir, pkg_name)
+    .map(|shared| shared.join("build").join("v8.fslock"))
+}
+
+fn acquire_lock() -> Option<LockFile> {
+  let lockfilepath = lockfile_path(&out_dir_abs(), env!("CARGO_PKG_NAME"))?;
   let mut lockfile = LockFile::open(&lockfilepath)
     .expect("Couldn't open lib download lockfile.");
   lockfile.lock_with_pid().expect("Couldn't get lock");
   println!("lockfile: {lockfilepath:?}");
-  lockfile
+  Some(lockfile)
 }
 
 fn build_binding() {
@@ -1035,25 +1032,37 @@ fn static_lib_dir() -> PathBuf {
   build_dir().join("gn_out").join("obj")
 }
 
-fn build_dir() -> PathBuf {
+fn out_dir_abs() -> PathBuf {
   let cwd = env::current_dir().unwrap();
-
-  // target/debug//build/rusty_v8-d9e5a424d4f96994/out/
   let out_dir = env::var_os("OUT_DIR").expect(
     "The 'OUT_DIR' environment is not set (it should be something like \
      'target/debug/rusty_v8-{hash}').",
   );
-  let out_dir_abs = cwd.join(out_dir);
+  cwd.join(out_dir)
+}
 
-  // This would be `target/debug` or `target/release`
-  out_dir_abs
-    .parent()
-    .unwrap()
-    .parent()
-    .unwrap()
-    .parent()
-    .unwrap()
-    .to_path_buf()
+fn cargo_shared_build_dir(out_dir: &Path, pkg_name: &str) -> Option<PathBuf> {
+  if out_dir.file_name().and_then(|s| s.to_str()) != Some("out") {
+    return None;
+  }
+  let crate_dir = out_dir.parent()?;
+  let crate_dir_name = crate_dir.file_name()?.to_str()?;
+  let hash = crate_dir_name.strip_prefix(pkg_name)?.strip_prefix('-')?;
+  if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    return None;
+  }
+  let build_parent = crate_dir.parent()?;
+  if build_parent.file_name().and_then(|s| s.to_str()) != Some("build") {
+    return None;
+  }
+  let profile_dir = build_parent.parent()?;
+  profile_dir.file_name()?;
+  Some(profile_dir.to_path_buf())
+}
+
+fn build_dir() -> PathBuf {
+  let out_dir = out_dir_abs();
+  cargo_shared_build_dir(&out_dir, env!("CARGO_PKG_NAME")).unwrap_or(out_dir)
 }
 
 fn replace_non_alphanumeric(url: &str) -> String {
@@ -1748,6 +1757,45 @@ fn copy_archive_to(url: &str, dst_path: &Path) -> Result<(), String> {
   Ok(())
 }
 
+/// Copies a plain file into `dst` without preserving source permissions
+/// (so read-only inputs such as `/nix/store` or published crate sources yield
+/// writable outputs) using a scratch `.part` file renamed atomically on success.
+fn stage_file(src: &Path, dst: &Path) -> Result<(), String> {
+  if let Some(parent) = dst.parent() {
+    fs::create_dir_all(parent)
+      .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+  }
+  let partfile = dst.with_extension("part");
+  let result = (|| {
+    let mut reader = fs::File::open(src)
+      .map_err(|e| format!("failed to open {}: {e}", src.display()))?;
+    let mut writer = fs::File::create(&partfile)
+      .map_err(|e| format!("failed to create {}: {e}", partfile.display()))?;
+    io::copy(&mut reader, &mut writer).map_err(|e| {
+      format!(
+        "failed to copy {} to {}: {e}",
+        src.display(),
+        partfile.display()
+      )
+    })?;
+    writer
+      .flush()
+      .map_err(|e| format!("failed to flush {}: {e}", partfile.display()))?;
+    drop(writer);
+    fs::rename(&partfile, dst).map_err(|e| {
+      format!(
+        "failed to rename {} to {}: {e}",
+        partfile.display(),
+        dst.display()
+      )
+    })
+  })();
+  if result.is_err() && partfile.exists() {
+    let _ = fs::remove_file(&partfile);
+  }
+  result
+}
+
 fn print_link_flags() {
   println!("cargo:rustc-link-lib=static=rusty_v8");
   let should_dyn_link_libcxx = env::var("CARGO_FEATURE_USE_CUSTOM_LIBCXX")
@@ -1802,6 +1850,55 @@ fn print_link_flags() {
   }
 }
 
+fn stage_prebuilt_binding<F>(
+  shipped_binding_path: &Path,
+  staged_binding_path: &Path,
+  must_fetch: bool,
+  allow_fallback: bool,
+  fetch: F,
+) -> Result<(), String>
+where
+  F: FnOnce(&Path) -> Result<(), String>,
+{
+  if !must_fetch {
+    stage_file(shipped_binding_path, staged_binding_path)?;
+    let _ = fs::remove_file(static_checksum_path(staged_binding_path));
+    return Ok(());
+  }
+
+  if let Some(parent) = staged_binding_path.parent() {
+    fs::create_dir_all(parent)
+      .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+  }
+
+  match fetch(staged_binding_path) {
+    Ok(()) => Ok(()),
+    Err(error) => {
+      if allow_fallback {
+        if staged_binding_path.exists() {
+          println!(
+            "cargo:warning=could not refresh the src binding, using the \
+             existing {} as-is (it may be stale)",
+            staged_binding_path.display()
+          );
+          return Ok(());
+        }
+        if shipped_binding_path.exists() {
+          stage_file(shipped_binding_path, staged_binding_path)?;
+          let _ = fs::remove_file(static_checksum_path(staged_binding_path));
+          println!(
+            "cargo:warning=could not refresh the src binding, using the \
+             shipped {} as-is (it may be stale)",
+            shipped_binding_path.display()
+          );
+          return Ok(());
+        }
+      }
+      Err(error)
+    }
+  }
+}
+
 fn print_prebuilt_src_binding_path() {
   let source = resolve_binding_source(
     env::var("RUSTY_V8_SRC_BINDING_PATH").ok(),
@@ -1817,7 +1914,11 @@ fn print_prebuilt_src_binding_path() {
   let features = prebuilt_features_suffix();
   let name = format!("src_binding{features}_{profile}_{target}.rs");
 
-  let src_binding_path = get_dirs().root.join("gen").join(name.clone());
+  let shipped_binding_path =
+    PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+      .join("gen")
+      .join(&name);
+  let staged_binding_path = out_dir_abs().join(&name);
 
   // A RUSTY_V8_ARCHIVE directory holds release assets by filename, so it is
   // the authoritative source for the binding too: no mirror/upstream
@@ -1827,68 +1928,49 @@ fn print_prebuilt_src_binding_path() {
     .ok()
     .filter(|archive| Path::new(archive).is_dir());
 
-  // The generated binding ships in the published crate under `gen/`. Download
-  // it when an explicit URL, a mirror, or an archive directory is
-  // configured, or when the file does not exist (e.g. a git checkout), so a
-  // missing binding surfaces as a build script error rather than a confusing
-  // `include!` failure.
-  if !matches!(source, BindingSource::Candidates)
+  // The generated binding ships in the published crate under `gen/`, which
+  // must be treated as read-only input. Always stage the active binding in
+  // `OUT_DIR`, downloading when an explicit URL, mirror, or archive directory
+  // is configured, or when no shipped binding exists (e.g. a git checkout).
+  let must_fetch = !matches!(source, BindingSource::Candidates)
     || env::var("RUSTY_V8_MIRROR").is_ok()
     || archive_dir.is_some()
-    || !src_binding_path.exists()
-  {
-    if let Some(parent) = src_binding_path.parent() {
-      fs::create_dir_all(parent).unwrap_or_else(|e| {
-        panic!("failed to create {}: {e}", parent.display())
-      });
-    }
-    // RUSTY_V8_SRC_BINDING_URL short-circuits the candidates, mirroring
-    // RUSTY_V8_ARCHIVE for the static lib.
-    let (urls, cache_key) = match (&source, &archive_dir) {
-      (BindingSource::Url(url), _) => (vec![url.clone()], None),
-      (_, Some(archive)) => (
-        vec![
-          Path::new(archive)
-            .join(&name)
-            .to_string_lossy()
-            .into_owned(),
-        ],
-        None,
-      ),
-      _ => (
-        artifact_url_candidates(&name),
-        Some(artifact_cache_key(&name)),
-      ),
-    };
-    if let Err(error) = try_download_artifact(
-      &urls,
-      &src_binding_path,
-      cache_key.as_deref(),
-      None,
-    ) {
-      // Under RUSTY_V8_SKIP_DOWNLOAD a stale-but-usable binding beats a
-      // failed refresh: dev contexts pointed at an incomplete mirror still
-      // need `cargo check` to pass. The same applies to an archive
-      // directory that lacks the binding file. A failed fetch never
-      // truncates the existing file (downloads land in a scratch file that
-      // is only renamed into place on success).
-      if (env_bool("RUSTY_V8_SKIP_DOWNLOAD") || archive_dir.is_some())
-        && src_binding_path.exists()
-      {
-        println!(
-          "cargo:warning=could not refresh the src binding, using the \
-           existing {} as-is (it may be stale)",
-          src_binding_path.display()
-        );
-      } else {
-        panic!("{error}");
-      }
-    }
-  }
+    || !shipped_binding_path.exists();
+  let allow_fallback =
+    env_bool("RUSTY_V8_SKIP_DOWNLOAD") || archive_dir.is_some();
+
+  stage_prebuilt_binding(
+    &shipped_binding_path,
+    &staged_binding_path,
+    must_fetch,
+    allow_fallback,
+    |target_path| {
+      // RUSTY_V8_SRC_BINDING_URL short-circuits the candidates, mirroring
+      // RUSTY_V8_ARCHIVE for the static lib.
+      let (urls, cache_key) = match (&source, &archive_dir) {
+        (BindingSource::Url(url), _) => (vec![url.clone()], None),
+        (_, Some(archive)) => (
+          vec![
+            Path::new(archive)
+              .join(&name)
+              .to_string_lossy()
+              .into_owned(),
+          ],
+          None,
+        ),
+        _ => (
+          artifact_url_candidates(&name),
+          Some(artifact_cache_key(&name)),
+        ),
+      };
+      try_download_artifact(&urls, target_path, cache_key.as_deref(), None)
+    },
+  )
+  .unwrap_or_else(|error| panic!("{error}"));
 
   println!(
     "cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH={}",
-    src_binding_path.display()
+    staged_binding_path.display()
   );
 }
 
@@ -1991,23 +2073,7 @@ struct Dirs {
 }
 
 fn get_dirs() -> Dirs {
-  // The OUT_DIR is going to be a crate-specific directory like
-  // "target/debug/build/cargo_gn_example-eee5160084460b2c"
-  // But we want to share the GN build amongst all crates
-  // and return the path "target/debug". So to find it, we walk up three
-  // directories.
-  // TODO(ry) This is quite brittle - if Cargo changes the directory structure
-  // this could break.
-  let out = env::var("OUT_DIR").map(PathBuf::from).unwrap();
-  let out = out
-    .parent()
-    .unwrap()
-    .parent()
-    .unwrap()
-    .parent()
-    .unwrap()
-    .to_owned();
-
+  let out = build_dir();
   let root = env::var("CARGO_MANIFEST_DIR").map(PathBuf::from).unwrap();
   let mut dirs = Dirs { out, root };
   maybe_symlink_root_dir(&mut dirs);
@@ -2677,5 +2743,210 @@ edge [fontsize=10]
       ),
       vec!["-resource-dir=/opt/llvm/lib/clang/21"]
     );
+  }
+
+  #[test]
+  fn test_cargo_shared_build_dir_cargo_layouts() {
+    let host =
+      Path::new("/workspace/target/debug/build/v8-d9e5a424d4f96994/out");
+    assert_eq!(
+      cargo_shared_build_dir(host, "v8"),
+      Some(PathBuf::from("/workspace/target/debug"))
+    );
+
+    let cross = Path::new(
+      "/workspace/target/x86_64-unknown-linux-gnu/release/build/v8-0123456789abcdef/out",
+    );
+    assert_eq!(
+      cargo_shared_build_dir(cross, "v8"),
+      Some(PathBuf::from(
+        "/workspace/target/x86_64-unknown-linux-gnu/release"
+      ))
+    );
+
+    let custom_profile =
+      Path::new("/workspace/target/release-lto/build/v8-abcdef0123456789/out");
+    assert_eq!(
+      cargo_shared_build_dir(custom_profile, "v8"),
+      Some(PathBuf::from("/workspace/target/release-lto"))
+    );
+
+    let trailing_slash =
+      Path::new("/workspace/target/debug/build/v8-d9e5a424d4f96994/out/");
+    assert_eq!(
+      cargo_shared_build_dir(trailing_slash, "v8"),
+      Some(PathBuf::from("/workspace/target/debug"))
+    );
+  }
+
+  #[test]
+  fn test_cargo_shared_build_dir_non_cargo_layouts() {
+    assert_eq!(
+      cargo_shared_build_dir(
+        Path::new(
+          "/sandbox/bazel-out/k8-opt/bin/external/crates__v8/v8_build_script.out_dir"
+        ),
+        "v8"
+      ),
+      None
+    );
+    assert_eq!(
+      cargo_shared_build_dir(
+        Path::new("/sandbox/buck-out/v2/gen/v8/__out__"),
+        "v8"
+      ),
+      None
+    );
+    assert_eq!(
+      cargo_shared_build_dir(Path::new("/build/target/build/v8.out"), "v8"),
+      None
+    );
+    assert_eq!(
+      cargo_shared_build_dir(
+        Path::new(
+          "/workspace/target/debug/build-script-build/v8-d9e5a424d4f96994/out"
+        ),
+        "v8"
+      ),
+      None
+    );
+    assert_eq!(
+      cargo_shared_build_dir(
+        Path::new("/workspace/target/debug/build/other-d9e5a424d4f96994/out"),
+        "v8"
+      ),
+      None
+    );
+    assert_eq!(
+      cargo_shared_build_dir(
+        Path::new("/workspace/target/debug/build/v8-nothex/out"),
+        "v8"
+      ),
+      None
+    );
+    assert_eq!(
+      cargo_shared_build_dir(Path::new("/build/v8-d9e5a424d4f96994/out"), "v8"),
+      None
+    );
+  }
+
+  #[test]
+  fn test_lockfile_path() {
+    assert_eq!(
+      lockfile_path(
+        Path::new("/workspace/target/debug/build/v8-d9e5a424d4f96994/out"),
+        "v8"
+      ),
+      Some(PathBuf::from("/workspace/target/debug/build/v8.fslock"))
+    );
+    assert_eq!(
+      lockfile_path(
+        Path::new("/sandbox/bazel-out/k8-opt/bin/v8_build_script.out_dir"),
+        "v8"
+      ),
+      None
+    );
+  }
+
+  #[cfg(unix)]
+  fn make_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(path, perms).unwrap();
+  }
+
+  #[cfg(not(unix))]
+  #[allow(clippy::permissions_set_readonly_false)]
+  fn make_writable(path: &Path) {
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms).unwrap();
+  }
+
+  #[test]
+  fn test_stage_file_does_not_preserve_readonly_permissions() {
+    let temp = env::temp_dir()
+      .join(format!("rusty_v8_stage_file_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir_all(&temp).unwrap();
+
+    let src = temp.join("shipped.rs");
+    let dst = temp.join("out").join("staged.rs");
+    fs::write(&src, "// v1\n").unwrap();
+    let mut perms = fs::metadata(&src).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&src, perms).unwrap();
+
+    stage_file(&src, &dst).unwrap();
+    assert_eq!(fs::read_to_string(&dst).unwrap(), "// v1\n");
+
+    // A second stage into the same destination must succeed even though src
+    // is read-only.
+    stage_file(&src, &dst).unwrap();
+    assert_eq!(fs::read_to_string(&dst).unwrap(), "// v1\n");
+
+    make_writable(&src);
+    let _ = fs::remove_dir_all(&temp);
+  }
+
+  #[test]
+  fn test_stage_prebuilt_binding_shipped_and_fallback() {
+    let temp = env::temp_dir()
+      .join(format!("rusty_v8_stage_binding_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    let manifest_gen = temp.join("manifest").join("gen");
+    let out_dir = temp.join("out");
+    fs::create_dir_all(&manifest_gen).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let name = "src_binding_release_x86_64-unknown-linux-gnu.rs";
+    let shipped = manifest_gen.join(name);
+    let staged = out_dir.join(name);
+    let staged_sum = static_checksum_path(&staged);
+    fs::write(&shipped, "// shipped\n").unwrap();
+    let mut ro = fs::metadata(&shipped).unwrap().permissions();
+    ro.set_readonly(true);
+    fs::set_permissions(&shipped, ro).unwrap();
+
+    // (a) Published crate: stages shipped into OUT_DIR and clears stale .sum.
+    fs::write(&staged_sum, "stale").unwrap();
+    stage_prebuilt_binding(&shipped, &staged, false, false, |_| {
+      panic!("should not fetch when shipped binding suffices")
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(&staged).unwrap(), "// shipped\n");
+    assert!(!staged_sum.exists());
+
+    // (b) Explicit fetch (e.g. archive_dir containing binding) stages into
+    // OUT_DIR without touching shipped.
+    stage_prebuilt_binding(&shipped, &staged, true, true, |dst| {
+      fs::write(dst, "// fetched\n").map_err(|e| e.to_string())
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(&staged).unwrap(), "// fetched\n");
+    assert_eq!(fs::read_to_string(&shipped).unwrap(), "// shipped\n");
+
+    // (d) Failed refresh with allow_fallback preserves existing staged file
+    // over shipped.
+    stage_prebuilt_binding(&shipped, &staged, true, true, |_| {
+      Err("offline".to_string())
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(&staged).unwrap(), "// fetched\n");
+
+    // (c) Failed refresh with no existing staged file falls back to staging
+    // shipped into OUT_DIR and clears any stale .sum.
+    fs::remove_file(&staged).unwrap();
+    fs::write(&staged_sum, "stale").unwrap();
+    stage_prebuilt_binding(&shipped, &staged, true, true, |_| {
+      Err("missing in archive_dir".to_string())
+    })
+    .unwrap();
+    assert_eq!(fs::read_to_string(&staged).unwrap(), "// shipped\n");
+    assert!(!staged_sum.exists());
+
+    make_writable(&shipped);
+    let _ = fs::remove_dir_all(&temp);
   }
 }
