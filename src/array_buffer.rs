@@ -418,9 +418,10 @@ rawable!(f32);
 rawable!(f64);
 
 #[cfg(not(feature = "v8_enable_sandbox"))]
+// V8 may retain the value beyond the caller's scope and drop it on another thread.
 impl<T: Sized> sealed::Rawable for Box<T>
 where
-  T: AsMut<[u8]>,
+  T: AsMut<[u8]> + Send + 'static,
 {
   fn byte_len(&mut self) -> usize {
     self.as_mut().as_mut().len()
