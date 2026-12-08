@@ -3630,6 +3630,32 @@ void v8__Platform__CustomPlatform__BASE__PostIdleTask(void* context,
                                                       void* isolate,
                                                       v8::IdleTask* task);
 void v8__Platform__CustomPlatform__BASE__DROP(void* context);
+bool v8__Platform__CustomPlatform__BASE__OnAllocatePages(void* context,
+                                                         size_t length,
+                                                         size_t alignment,
+                                                         int permissions);
+void v8__Platform__CustomPlatform__BASE__OnPagesAllocated(void* context,
+                                                          void* address,
+                                                          size_t length,
+                                                          int permissions);
+void v8__Platform__CustomPlatform__BASE__OnFreePages(void* context,
+                                                     void* address,
+                                                     size_t length);
+void v8__Platform__CustomPlatform__BASE__OnReleasePages(void* context,
+                                                        void* address,
+                                                        size_t length,
+                                                        size_t new_length);
+bool v8__Platform__CustomPlatform__BASE__OnSetPermissions(void* context,
+                                                          void* address,
+                                                          size_t length,
+                                                          int permissions);
+bool v8__Platform__CustomPlatform__BASE__OnRecommitPages(void* context,
+                                                         void* address,
+                                                         size_t length,
+                                                         int permissions);
+void v8__Platform__CustomPlatform__BASE__OnDecommitPages(void* context,
+                                                         void* address,
+                                                         size_t length);
 }
 
 // FFI functions for running and deleting V8 tasks from Rust.
@@ -3699,6 +3725,119 @@ class CustomTaskRunner final : public v8::TaskRunner {
   v8::Isolate* isolate_;
 };
 
+// PageAllocator wrapper that delegates to DefaultPlatform's PageAllocator while
+// forwarding allocation, free, release, permission and commit changes to Rust
+// via PlatformImpl. These calls can come from any thread, including V8's
+// background GC and compiler threads.
+class CustomPageAllocator final : public v8::PageAllocator {
+ public:
+  CustomPageAllocator(v8::PageAllocator* inner, void* context)
+      : inner_(inner), context_(context) {}
+
+  size_t AllocatePageSize() override { return inner_->AllocatePageSize(); }
+  size_t CommitPageSize() override { return inner_->CommitPageSize(); }
+  void SetRandomMmapSeed(int64_t seed) override {
+    inner_->SetRandomMmapSeed(seed);
+  }
+  void* GetRandomMmapAddr() override { return inner_->GetRandomMmapAddr(); }
+
+  void* AllocatePages(void* address, size_t length, size_t alignment,
+                      Permission permissions) override {
+    if (!v8__Platform__CustomPlatform__BASE__OnAllocatePages(
+            context_, length, alignment, static_cast<int>(permissions))) {
+      return nullptr;
+    }
+    void* ptr = inner_->AllocatePages(address, length, alignment, permissions);
+    v8__Platform__CustomPlatform__BASE__OnPagesAllocated(
+        context_, ptr, length, static_cast<int>(permissions));
+    return ptr;
+  }
+
+  // Free and release are reported before unmapping, so another thread cannot
+  // be handed the same address (and report it as allocated) first.
+  bool FreePages(void* address, size_t length) override {
+    v8__Platform__CustomPlatform__BASE__OnFreePages(context_, address, length);
+    return inner_->FreePages(address, length);
+  }
+
+  bool ReleasePages(void* address, size_t length, size_t new_length) override {
+    v8__Platform__CustomPlatform__BASE__OnReleasePages(context_, address,
+                                                       length, new_length);
+    return inner_->ReleasePages(address, length, new_length);
+  }
+
+  bool SetPermissions(void* address, size_t length,
+                      Permission permissions) override {
+    if (!v8__Platform__CustomPlatform__BASE__OnSetPermissions(
+            context_, address, length, static_cast<int>(permissions))) {
+      return false;
+    }
+    return inner_->SetPermissions(address, length, permissions);
+  }
+
+  bool RecommitPages(void* address, size_t length,
+                     Permission permissions) override {
+    if (!v8__Platform__CustomPlatform__BASE__OnRecommitPages(
+            context_, address, length, static_cast<int>(permissions))) {
+      return false;
+    }
+    return inner_->RecommitPages(address, length, permissions);
+  }
+
+  bool DiscardSystemPages(void* address, size_t length) override {
+    return inner_->DiscardSystemPages(address, length);
+  }
+
+  bool DecommitPages(void* address, size_t length) override {
+    bool ok = inner_->DecommitPages(address, length);
+    if (ok) {
+      v8__Platform__CustomPlatform__BASE__OnDecommitPages(context_, address,
+                                                          length);
+    }
+    return ok;
+  }
+
+  bool SealPages(void* address, size_t length) override {
+    return inner_->SealPages(address, length);
+  }
+
+  bool CanAllocateSharedPages() override {
+    return inner_->CanAllocateSharedPages();
+  }
+
+  std::unique_ptr<SharedMemory> AllocateSharedPages(
+      size_t length, const void* original_address) override {
+    return inner_->AllocateSharedPages(length, original_address);
+  }
+
+ private:
+  v8::PageAllocator* inner_;
+  void* context_;
+};
+
+static_assert(static_cast<int>(v8::PageAllocator::kNoAccess) == 0);
+static_assert(static_cast<int>(v8::PageAllocator::kRead) == 1);
+static_assert(static_cast<int>(v8::PageAllocator::kReadWrite) == 2);
+static_assert(static_cast<int>(v8::PageAllocator::kReadWriteExecute) == 3);
+static_assert(static_cast<int>(v8::PageAllocator::kReadExecute) == 4);
+static_assert(static_cast<int>(v8::PageAllocator::kNoAccessWillJitLater) == 5);
+
+// Owns the Rust PlatformImpl context and the page allocator wrapper.
+// CustomPlatform inherits from this before DefaultPlatform, so it is destroyed
+// after ~DefaultPlatform has joined the worker threads, which may still call
+// into the page allocator or the context while shutting down.
+struct CustomPlatformContext {
+  explicit CustomPlatformContext(void* context) : platform_context_(context) {}
+
+  ~CustomPlatformContext() {
+    custom_page_allocator_.reset();
+    v8__Platform__CustomPlatform__BASE__DROP(platform_context_);
+  }
+
+  void* platform_context_;
+  std::unique_ptr<CustomPageAllocator> custom_page_allocator_;
+};
+
 // Platform subclass that wraps each isolate's TaskRunner to notify Rust
 // when foreground tasks are posted. Follows the inspector API pattern.
 //
@@ -3706,22 +3845,28 @@ class CustomTaskRunner final : public v8::TaskRunner {
 // on DefaultPlatform — V8's free function does static_cast<DefaultPlatform*>
 // and calls it directly, bypassing any override. Isolate cleanup must be
 // handled on the Rust side (e.g. in the isolate's Drop impl).
-class CustomPlatform : public v8::platform::DefaultPlatform {
+class CustomPlatform : private CustomPlatformContext,
+                       public v8::platform::DefaultPlatform {
   using IdleTaskSupport = v8::platform::IdleTaskSupport;
 
  public:
   CustomPlatform(int thread_pool_size, IdleTaskSupport idle_task_support,
-                 bool unprotected, void* context)
-      : DefaultPlatform(thread_pool_size, idle_task_support),
-        unprotected_(unprotected),
-        context_(context) {}
-
-  // SAFETY: The platform is single-owner (via unique_ptr). The destructor
-  // runs after all isolates have been disposed and no more task runner
-  // callbacks can fire, so DROP does not race with other callbacks.
-  ~CustomPlatform() override {
-    v8__Platform__CustomPlatform__BASE__DROP(context_);
+                 bool unprotected, bool wrap_page_allocator, void* context)
+      : CustomPlatformContext(context),
+        DefaultPlatform(thread_pool_size, idle_task_support),
+        unprotected_(unprotected) {
+    if (wrap_page_allocator) {
+      if (v8::PageAllocator* inner = DefaultPlatform::GetPageAllocator()) {
+        custom_page_allocator_ =
+            std::make_unique<CustomPageAllocator>(inner, context);
+      }
+    }
   }
+
+  // SAFETY: The platform is single-owner (via unique_ptr). DROP runs in
+  // ~CustomPlatformContext, after ~DefaultPlatform has joined the worker
+  // threads, so it does not race with task runner or page allocator callbacks.
+  ~CustomPlatform() override = default;
 
   std::shared_ptr<v8::TaskRunner> GetForegroundTaskRunner(
       v8::Isolate* isolate, v8::TaskPriority priority) override {
@@ -3733,8 +3878,8 @@ class CustomPlatform : public v8::platform::DefaultPlatform {
       auto runner = it->second.lock();
       if (runner) return runner;
     }
-    auto custom =
-        std::make_shared<CustomTaskRunner>(original, context_, isolate);
+    auto custom = std::make_shared<CustomTaskRunner>(
+        original, platform_context_, isolate);
     runners_[key] = custom;
     return custom;
   }
@@ -3748,9 +3893,13 @@ class CustomPlatform : public v8::platform::DefaultPlatform {
     return DefaultPlatform::GetThreadIsolatedAllocator();
   }
 
+  v8::PageAllocator* GetPageAllocator() override {
+    if (custom_page_allocator_) return custom_page_allocator_.get();
+    return DefaultPlatform::GetPageAllocator();
+  }
+
  private:
   bool unprotected_;
-  void* context_;
   std::mutex mutex_;
   // weak_ptr so runners are kept alive only while V8 holds a reference.
   // When V8 drops its shared_ptr (e.g. on isolate shutdown), the weak_ptr
@@ -3816,7 +3965,9 @@ v8::Platform* v8__Platform__NewSingleThreadedDefaultPlatform(
 
 v8::Platform* v8__Platform__NewCustomPlatform(int thread_pool_size,
                                               bool idle_task_support,
-                                              bool unprotected, void* context) {
+                                              bool unprotected,
+                                              bool wrap_page_allocator,
+                                              void* context) {
   if (thread_pool_size < 1) {
     thread_pool_size = std::thread::hardware_concurrency();
   }
@@ -3825,7 +3976,7 @@ v8::Platform* v8__Platform__NewCustomPlatform(int thread_pool_size,
              thread_pool_size,
              idle_task_support ? v8::platform::IdleTaskSupport::kEnabled
                                : v8::platform::IdleTaskSupport::kDisabled,
-             unprotected, context)
+             unprotected, wrap_page_allocator, context)
       .release();
 }
 

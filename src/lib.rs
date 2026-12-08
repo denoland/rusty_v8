@@ -150,6 +150,7 @@ pub use microtask::MicrotaskQueueHandle;
 pub use module::*;
 pub use object::*;
 pub use platform::IdleTask;
+pub use platform::PagePermission;
 pub use platform::Platform;
 pub use platform::PlatformImpl;
 pub use platform::Task;
