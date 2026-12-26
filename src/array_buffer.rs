@@ -370,7 +370,9 @@ macro_rules! rawable {
         (ptr as _, ptr as _)
       }
 
-      unsafe fn drop_raw(ptr: *const (), len: usize) {
+      unsafe fn drop_raw(ptr: *const (), byte_len: usize) {
+        // V8 hands back the length in bytes, the slice needs it in elements
+        let len = byte_len / std::mem::size_of::<$ty>();
         // Fatten the thin pointer
         _ = unsafe {
           Self::from_raw(std::ptr::slice_from_raw_parts_mut(ptr as _, len))
