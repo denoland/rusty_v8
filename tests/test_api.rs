@@ -12363,6 +12363,32 @@ fn isolate_data_slots() {
 }
 
 #[test]
+#[should_panic]
+fn isolate_get_data_slot_out_of_range() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = v8::Isolate::new(Default::default());
+  let n = isolate.get_number_of_data_slots();
+  isolate.get_data(n);
+}
+
+#[test]
+#[should_panic]
+fn isolate_set_data_slot_out_of_range() {
+  let _setup_guard = setup::parallel_test();
+  let mut isolate = v8::Isolate::new(Default::default());
+  let n = isolate.get_number_of_data_slots();
+  isolate.set_data(n, std::ptr::null_mut());
+}
+
+#[test]
+#[should_panic]
+fn isolate_set_data_slot_wraps() {
+  let _setup_guard = setup::parallel_test();
+  let mut isolate = v8::Isolate::new(Default::default());
+  isolate.set_data(u32::MAX, std::ptr::null_mut());
+}
+
+#[test]
 fn context_embedder_data() {
   let _setup_guard = setup::parallel_test();
   let isolate = &mut v8::Isolate::new(Default::default());

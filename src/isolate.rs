@@ -1329,14 +1329,24 @@ impl Isolate {
 
   /// Retrieve embedder-specific data from the isolate.
   /// Returns NULL if SetData has never been called for the given `slot`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `slot >= Isolate::get_number_of_data_slots()`.
   pub fn get_data(&self, slot: u32) -> *mut c_void {
+    assert!(slot < self.get_number_of_data_slots());
     self.get_data_internal(Self::INTERNAL_DATA_SLOT_COUNT + slot)
   }
 
   /// Associate embedder-specific data with the isolate. `slot` has to be
   /// between 0 and `Isolate::get_number_of_data_slots()`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `slot >= Isolate::get_number_of_data_slots()`.
   #[inline(always)]
   pub fn set_data(&mut self, slot: u32, data: *mut c_void) {
+    assert!(slot < self.get_number_of_data_slots());
     self.set_data_internal(Self::INTERNAL_DATA_SLOT_COUNT + slot, data);
   }
 
