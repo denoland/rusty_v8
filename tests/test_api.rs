@@ -1995,6 +1995,81 @@ fn no_internal_field() {
 }
 
 #[test]
+fn set_aligned_pointer_in_internal_field_roundtrip() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let object_templ = v8::ObjectTemplate::new(scope);
+  assert!(object_templ.set_internal_field_count(1));
+  let object = object_templ.new_instance(scope).unwrap();
+
+  let value = 42u32;
+  let ptr = (&value as *const u32).cast::<std::ffi::c_void>();
+  object.set_aligned_pointer_in_internal_field(0, ptr, 0);
+  let got = unsafe { object.get_aligned_pointer_from_internal_field(0, 0) };
+  assert_eq!(got, ptr);
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn set_aligned_pointer_in_internal_field_negative_index_no_fields() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let object = v8::Object::new(scope);
+  assert_eq!(0, object.internal_field_count());
+  object.set_aligned_pointer_in_internal_field(
+    -1,
+    0x1000 as *const std::ffi::c_void,
+    0,
+  );
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn set_aligned_pointer_in_internal_field_negative_index_with_fields() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let object_templ = v8::ObjectTemplate::new(scope);
+  assert!(object_templ.set_internal_field_count(1));
+  let object = object_templ.new_instance(scope).unwrap();
+  object.set_aligned_pointer_in_internal_field(
+    -1,
+    0x1000 as *const std::ffi::c_void,
+    0,
+  );
+}
+
+#[test]
+#[should_panic(expected = "out of bounds")]
+fn set_aligned_pointer_in_internal_field_out_of_bounds_index() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let object_templ = v8::ObjectTemplate::new(scope);
+  assert!(object_templ.set_internal_field_count(1));
+  let object = object_templ.new_instance(scope).unwrap();
+  object.set_aligned_pointer_in_internal_field(
+    1,
+    0x1000 as *const std::ffi::c_void,
+    0,
+  );
+}
+
+#[test]
 fn object_template() {
   let _setup_guard = setup::parallel_test();
   let isolate = &mut v8::Isolate::new(Default::default());
