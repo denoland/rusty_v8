@@ -401,35 +401,47 @@ impl Context {
     }
   }
 
+  #[inline(always)]
+  fn checked_embedder_data_slot(slot: i32) -> i32 {
+    assert!(slot >= 0, "embedder data slot {slot} must be non-negative");
+    slot
+      .checked_add(Self::INTERNAL_SLOT_COUNT)
+      .expect("embedder data slot overflow")
+  }
+
   /// Sets the embedder data with the given index, growing the data as needed.
   ///
   /// Note that index 0 currently has a special meaning for Chrome's debugger.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `slot` is negative or overflows when offset by internal slots.
   #[inline(always)]
   pub fn set_embedder_data(&self, slot: i32, data: Local<'_, Value>) {
+    let internal_slot = Self::checked_embedder_data_slot(slot);
     // Initialize the annex when slot count > INTERNAL_SLOT_COUNT.
     self.get_annex_mut(true);
 
     unsafe {
-      v8__Context__SetEmbedderData(
-        self,
-        slot + Self::INTERNAL_SLOT_COUNT,
-        &*data,
-      );
+      v8__Context__SetEmbedderData(self, internal_slot, &*data);
     }
   }
 
   /// Gets the embedder data with the given index, which must have been set by
   /// a previous call to SetEmbedderData with the same index.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `slot` is negative or overflows when offset by internal slots.
   #[inline(always)]
   pub fn get_embedder_data<'s>(
     &self,
     scope: &PinScope<'s, '_, ()>,
     slot: i32,
   ) -> Option<Local<'s, Value>> {
+    let internal_slot = Self::checked_embedder_data_slot(slot);
     unsafe {
-      scope.cast_local(|_| {
-        v8__Context__GetEmbedderData(self, slot + Self::INTERNAL_SLOT_COUNT)
-      })
+      scope.cast_local(|_| v8__Context__GetEmbedderData(self, internal_slot))
     }
   }
 
@@ -438,6 +450,10 @@ impl Context {
   ///
   /// This is equivalent to calling
   /// [`set_aligned_pointer_in_embedder_data_with_tag`] with the default tag.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `slot` is negative or overflows when offset by internal slots.
   ///
   /// # Safety
   /// The pointer must be 2-byte aligned.
@@ -486,8 +502,9 @@ impl Context {
   ///
   /// # Panics
   ///
-  /// Panics if `tag` is not less than [`EMBEDDER_DATA_TAG_COUNT`]. V8 aborts
-  /// the process for out-of-range tags, so this is checked here instead.
+  /// Panics if `slot` is negative or overflows when offset by internal slots,
+  /// or if `tag` is not less than [`EMBEDDER_DATA_TAG_COUNT`]. V8 aborts the
+  /// process for out-of-range tags, so this is checked here instead.
   ///
   /// # Safety
   /// The pointer must be 2-byte aligned.
@@ -503,6 +520,7 @@ impl Context {
     data: *mut c_void,
     tag: u16,
   ) {
+    let internal_slot = Self::checked_embedder_data_slot(slot);
     Self::assert_valid_embedder_data_tag(tag);
 
     // Initialize the annex when slot count > INTERNAL_SLOT_COUNT.
@@ -511,7 +529,7 @@ impl Context {
     unsafe {
       v8__Context__SetAlignedPointerInEmbedderData(
         self,
-        slot + Self::INTERNAL_SLOT_COUNT,
+        internal_slot,
         data,
         tag,
       );
@@ -521,6 +539,10 @@ impl Context {
   /// Gets a 2-byte-aligned native pointer from the embedder data with the
   /// given index, which must have been set by a previous call to
   /// [`set_aligned_pointer_in_embedder_data`] with the same index.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `slot` is negative or overflows when offset by internal slots.
   ///
   /// [`set_aligned_pointer_in_embedder_data`]:
   ///     Context::set_aligned_pointer_in_embedder_data
@@ -547,7 +569,8 @@ impl Context {
   ///
   /// # Panics
   ///
-  /// Panics if `tag` is not less than [`EMBEDDER_DATA_TAG_COUNT`].
+  /// Panics if `slot` is negative or overflows when offset by internal slots,
+  /// or if `tag` is not less than [`EMBEDDER_DATA_TAG_COUNT`].
   ///
   /// [`set_aligned_pointer_in_embedder_data_with_tag`]:
   ///     Context::set_aligned_pointer_in_embedder_data_with_tag
@@ -558,14 +581,11 @@ impl Context {
     slot: i32,
     tag: u16,
   ) -> *mut c_void {
+    let internal_slot = Self::checked_embedder_data_slot(slot);
     Self::assert_valid_embedder_data_tag(tag);
 
     unsafe {
-      v8__Context__GetAlignedPointerFromEmbedderData(
-        self,
-        slot + Self::INTERNAL_SLOT_COUNT,
-        tag,
-      )
+      v8__Context__GetAlignedPointerFromEmbedderData(self, internal_slot, tag)
     }
   }
 
