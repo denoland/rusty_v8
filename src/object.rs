@@ -855,7 +855,13 @@ impl Object {
   /// Gets a 2-byte-aligned native pointer from an internal field.
   ///
   /// # Safety
-  /// This field must have been set by SetAlignedPointerInInternalField, everything else leads to undefined behavior.
+  ///
+  /// `index` must satisfy `0 <= index < self.internal_field_count()`, and this
+  /// field must have been set by [`set_aligned_pointer_in_internal_field`];
+  /// everything else leads to undefined behavior.
+  ///
+  /// [`set_aligned_pointer_in_internal_field`]:
+  ///     Object::set_aligned_pointer_in_internal_field
   #[inline(always)]
   pub unsafe fn get_aligned_pointer_from_internal_field(
     &self,
@@ -866,7 +872,17 @@ impl Object {
   }
 
   /// Sets a 2-byte-aligned native pointer in an internal field.
-  /// To retrieve such a field, GetAlignedPointerFromInternalField must be used.
+  /// To retrieve such a field, [`get_aligned_pointer_from_internal_field`] must
+  /// be used.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `index` is negative or greater than or equal to
+  /// [`internal_field_count`].
+  ///
+  /// [`get_aligned_pointer_from_internal_field`]:
+  ///     Object::get_aligned_pointer_from_internal_field
+  /// [`internal_field_count`]: Object::internal_field_count
   #[allow(clippy::not_unsafe_ptr_arg_deref)]
   #[inline(always)]
   pub fn set_aligned_pointer_in_internal_field(
@@ -875,6 +891,15 @@ impl Object {
     value: *const c_void,
     tag: u16,
   ) {
+    // V8's InternalFieldOK only checks `index < GetEmbedderFieldCount()` using
+    // signed comparison, so negative indexes bypass the check and write before
+    // the embedder fields over the object header, while `index >= count`
+    // aborts or writes out of bounds.
+    let count = self.internal_field_count();
+    assert!(
+      index >= 0 && (index as usize) < count,
+      "internal field index {index} out of bounds for object with {count} internal field(s)"
+    );
     unsafe {
       v8__Object__SetAlignedPointerInInternalField(self, index, value, tag)
     }
