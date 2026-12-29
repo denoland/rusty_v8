@@ -12405,6 +12405,62 @@ fn context_embedder_data() {
 }
 
 #[test]
+#[should_panic(expected = "non-negative")]
+fn context_set_embedder_data_negative_slot() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+  let v = v8::Integer::new(scope, 42);
+  context.set_embedder_data(-1, v.into());
+}
+
+#[test]
+#[should_panic(expected = "overflow")]
+fn context_set_embedder_data_overflow_slot() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+  let v = v8::Integer::new(scope, 42);
+  context.set_embedder_data(i32::MAX, v.into());
+}
+
+#[test]
+#[should_panic(expected = "non-negative")]
+fn context_get_embedder_data_negative_slot() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let _ = context.get_embedder_data(scope, -1);
+}
+
+#[test]
+#[should_panic(expected = "non-negative")]
+fn context_set_aligned_pointer_in_embedder_data_negative_slot() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  unsafe {
+    context.set_aligned_pointer_in_embedder_data(-1, std::ptr::null_mut());
+  }
+}
+
+#[test]
+#[should_panic(expected = "non-negative")]
+fn context_get_aligned_pointer_from_embedder_data_negative_slot() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let _ = context.get_aligned_pointer_from_embedder_data(-1);
+}
+
+#[test]
 fn host_create_shadow_realm_context_callback() {
   let _setup_guard = setup::parallel_test();
 
