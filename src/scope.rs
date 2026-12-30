@@ -951,7 +951,9 @@ impl<C> ClearCachedContext for HandleScope<'_, C> {
 }
 
 impl<C> ClearCachedContext for CallbackScope<'_, C> {
-  fn clear_cached_context(&self) {}
+  fn clear_cached_context(&self) {
+    self.context.set(None);
+  }
 }
 
 impl<P: ClearCachedContext> ClearCachedContext for PinnedRef<'_, P> {

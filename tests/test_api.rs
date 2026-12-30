@@ -17842,3 +17842,58 @@ fn temporal_host_system_utc_epoch_nanoseconds_callback() {
     assert_eq!(now, "1700000000000000000");
   }
 }
+
+#[test]
+fn callback_scope_context_scope_clears_cached_context() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+
+  let ctx_a = v8::Context::new(scope, Default::default());
+  let ctx_b = v8::Context::new(scope, Default::default());
+  scope.set_slot(v8::Global::new(scope, ctx_b));
+
+  let scope = &mut v8::ContextScope::new(scope, ctx_a);
+
+  unsafe extern "C" fn inner_cb(_info: *const v8::FunctionCallbackInfo) {}
+
+  unsafe extern "C" fn outer_cb(info: *const v8::FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    v8::callback_scope!(unsafe cb_scope, info);
+
+    let before = cb_scope.get_current_context();
+    let ctx_b = {
+      let g = cb_scope.get_slot::<v8::Global<v8::Context>>().unwrap();
+      v8::Local::new(cb_scope, g)
+    };
+    assert_ne!(before, ctx_b);
+
+    {
+      let cscope = &mut v8::ContextScope::new(cb_scope, ctx_b);
+      assert_eq!(cscope.get_current_context(), ctx_b);
+
+      let obj = v8::Object::new(cscope);
+      assert_eq!(obj.get_creation_context(cscope).unwrap(), ctx_b);
+
+      let func = v8::Function::builder_raw(inner_cb).build(cscope).unwrap();
+      assert_eq!(func.get_creation_context(cscope).unwrap(), ctx_b);
+
+      let src = v8::String::new(cscope, "globalThis").unwrap();
+      let script = v8::Script::compile(cscope, src, None).unwrap();
+      let res = script.run(cscope).unwrap();
+      assert_eq!(res, ctx_b.global(cscope));
+    }
+
+    assert_eq!(cb_scope.get_current_context(), before);
+  }
+
+  let func = v8::Function::new_raw(scope, outer_cb).unwrap();
+  let recv: v8::Local<v8::Value> = ctx_a.global(scope).into();
+  func.call(scope, recv, &[]).unwrap();
+
+  {
+    v8::callback_scope!(unsafe cb_scope, ctx_a);
+    let cscope = &mut v8::ContextScope::new(cb_scope, ctx_b);
+    assert_eq!(cscope.get_current_context(), ctx_b);
+  }
+}
