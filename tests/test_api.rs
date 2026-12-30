@@ -17842,3 +17842,51 @@ fn temporal_host_system_utc_epoch_nanoseconds_callback() {
     assert_eq!(now, "1700000000000000000");
   }
 }
+
+#[test]
+fn function_get_name_non_js_function_callables() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  // Callable Proxy: Value::IsFunction() is true, Function::GetName() returns undefined.
+  let proxy_val = eval(scope, "new Proxy(function foo() {}, {})").unwrap();
+  assert!(proxy_val.is_proxy());
+  assert!(proxy_val.is_function());
+  let proxy_fn = v8::Local::<v8::Function>::try_from(proxy_val).unwrap();
+  let proxy_name = proxy_fn.get_name(scope);
+  assert!(proxy_name.is_undefined());
+  assert_eq!(proxy_name.to_rust_string_lossy(scope), "undefined");
+
+  // Callable ObjectTemplate instance (SetCallAsFunctionHandler) also returns undefined.
+  let tmpl = v8::ObjectTemplate::new(scope);
+  tmpl.set_call_as_function_handler(
+    |_scope: &mut v8::PinScope,
+     _args: v8::FunctionCallbackArguments,
+     _rv: v8::ReturnValue| {},
+    None,
+  );
+  let callable_obj = tmpl.new_instance(scope).unwrap();
+  assert!(callable_obj.is_function());
+  let callable_fn = v8::Local::<v8::Function>::try_from(callable_obj).unwrap();
+  let callable_name = callable_fn.get_name(scope);
+  assert!(callable_name.is_undefined());
+
+  // Regular JSFunction and JSBoundFunction still return String names.
+  let regular_fn = v8::Local::<v8::Function>::try_from(
+    eval(scope, "function bar() {}; bar").unwrap(),
+  )
+  .unwrap();
+  let regular_name = regular_fn.get_name(scope);
+  assert!(regular_name.is_string());
+  assert_eq!(regular_name.to_rust_string_lossy(scope), "bar");
+
+  let bound_fn =
+    v8::Local::<v8::Function>::try_from(eval(scope, "bar.bind(null)").unwrap())
+      .unwrap();
+  let bound_name = bound_fn.get_name(scope);
+  assert!(bound_name.is_string());
+  assert_eq!(bound_name.to_rust_string_lossy(scope), "bound bar");
+}
