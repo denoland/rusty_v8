@@ -17842,3 +17842,89 @@ fn temporal_host_system_utc_epoch_nanoseconds_callback() {
     assert_eq!(now, "1700000000000000000");
   }
 }
+
+#[test]
+fn object_clone_object() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  // 1. Ordinary object: shallow copy preserves properties and prototype,
+  //    while own-property mutations stay isolated.
+  let orig = eval(
+    scope,
+    "(() => { const p = { inherited: 7 }; const o = Object.create(p); o.a = 1; o.nested = { x: 2 }; return o; })()",
+  )
+  .unwrap()
+  .to_object(scope)
+  .unwrap();
+  let cloned = orig.clone_object(scope);
+  assert_ne!(orig, cloned);
+  assert_eq!(
+    orig.get_prototype(scope).unwrap(),
+    cloned.get_prototype(scope).unwrap()
+  );
+
+  let k_a = v8::String::new(scope, "a").unwrap();
+  let k_nested = v8::String::new(scope, "nested").unwrap();
+  assert_eq!(
+    cloned.get(scope, k_a.into()).unwrap().int32_value(scope),
+    Some(1)
+  );
+  assert_eq!(
+    orig.get(scope, k_nested.into()).unwrap(),
+    cloned.get(scope, k_nested.into()).unwrap()
+  );
+
+  let v_99 = v8::Integer::new(scope, 99);
+  cloned.set(scope, k_a.into(), v_99.into()).unwrap();
+  assert_eq!(
+    orig.get(scope, k_a.into()).unwrap().int32_value(scope),
+    Some(1)
+  );
+  assert_eq!(
+    cloned.get(scope, k_a.into()).unwrap().int32_value(scope),
+    Some(99)
+  );
+
+  // 2. ObjectTemplate API wrapper boilerplate cloning preserves prototype and
+  //    internal-field layout while keeping per-instance fields independent.
+  let tmpl = v8::ObjectTemplate::new(scope);
+  tmpl.set_internal_field_count(2);
+  let boilerplate = tmpl.new_instance(scope).unwrap();
+  let v_zero = v8::Integer::new(scope, 0);
+  assert!(boilerplate.set_internal_field(0, v_zero.into()));
+
+  let cloned_api = boilerplate.clone_object(scope);
+  assert_eq!(cloned_api.internal_field_count(), 2);
+  let v_42 = v8::Integer::new(scope, 42);
+  assert!(cloned_api.set_internal_field(0, v_42.into()));
+  let bp_f0 = v8::Local::<v8::Value>::try_from(
+    boilerplate.get_internal_field(scope, 0).unwrap(),
+  )
+  .unwrap();
+  let cl_f0 = v8::Local::<v8::Value>::try_from(
+    cloned_api.get_internal_field(scope, 0).unwrap(),
+  )
+  .unwrap();
+  assert_eq!(bp_f0.int32_value(scope), Some(0));
+  assert_eq!(cl_f0.int32_value(scope), Some(42));
+}
+
+#[test]
+#[should_panic(expected = "Proxy objects cannot be cloned")]
+fn object_clone_object_rejects_proxy() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+
+  let proxy = eval(scope, "new Proxy({}, {})")
+    .unwrap()
+    .to_object(scope)
+    .unwrap();
+  let _ = proxy.clone_object(scope);
+}
