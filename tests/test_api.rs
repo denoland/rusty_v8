@@ -17842,3 +17842,64 @@ fn temporal_host_system_utc_epoch_nanoseconds_callback() {
     assert_eq!(now, "1700000000000000000");
   }
 }
+
+#[test]
+fn function_callback_arguments_get_isolate() {
+  let _setup_guard = setup::parallel_test();
+  let isolate = &mut v8::Isolate::new(Default::default());
+  isolate.set_slot(0x1234_5678usize);
+
+  unsafe extern "C" fn cb_from_info(info: *const v8::FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let mut args =
+      v8::FunctionCallbackArguments::from_function_callback_info(info);
+    let slot_val = {
+      let iso = unsafe { args.get_isolate() };
+      *iso.get_slot::<usize>().unwrap()
+    };
+    let mut rv = v8::ReturnValue::from_function_callback_info(info);
+    rv.set_uint32(slot_val as u32);
+  }
+
+  unsafe extern "C" fn cb_from_parts(info: *const v8::FunctionCallbackInfo) {
+    let info = unsafe { &*info };
+    let parts = info.get_parts();
+    let mut args =
+      v8::FunctionCallbackArguments::from_function_callback_info_parts(
+        info, &parts,
+      );
+    let slot_val = {
+      let iso = unsafe { args.get_isolate() };
+      let v = iso.get_slot_mut::<usize>().unwrap();
+      *v += 1;
+      *v
+    };
+    let mut rv = parts.return_value;
+    rv.set_uint32(slot_val as u32);
+  }
+
+  v8::scope!(let scope, isolate);
+  let context = v8::Context::new(scope, Default::default());
+  let scope = &mut v8::ContextScope::new(scope, context);
+  let global = context.global(scope);
+
+  let f1 = v8::Function::new_raw(scope, cb_from_info).unwrap();
+  let k1 = v8::String::new(scope, "fromInfo").unwrap();
+  global.set(scope, k1.into(), f1.into()).unwrap();
+
+  let f2 = v8::Function::new_raw(scope, cb_from_parts).unwrap();
+  let k2 = v8::String::new(scope, "fromParts").unwrap();
+  global.set(scope, k2.into(), f2.into()).unwrap();
+
+  let r1 = eval(scope, "fromInfo()")
+    .unwrap()
+    .uint32_value(scope)
+    .unwrap();
+  assert_eq!(r1, 0x1234_5678);
+
+  let r2 = eval(scope, "fromParts()")
+    .unwrap()
+    .uint32_value(scope)
+    .unwrap();
+  assert_eq!(r2, 0x1234_5679);
+}

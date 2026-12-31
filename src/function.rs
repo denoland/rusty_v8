@@ -382,6 +382,7 @@ impl<T> PropertyCallbackInfo<T> {
 #[derive(Debug)]
 pub struct FunctionCallbackArguments<'s> {
   info: &'s FunctionCallbackInfo,
+  isolate: Option<Isolate>,
   data: Option<Local<'s, Value>>,
   length: Option<int>,
 }
@@ -391,13 +392,14 @@ impl<'s> FunctionCallbackArguments<'s> {
   pub fn from_function_callback_info(info: &'s FunctionCallbackInfo) -> Self {
     Self {
       info,
+      isolate: None,
       data: None,
       length: None,
     }
   }
 
   /// Creates callback arguments from [`FunctionCallbackInfoParts`], reusing the
-  /// already-loaded callback data and argument length.
+  /// already-loaded isolate, callback data, and argument length.
   #[inline(always)]
   pub fn from_function_callback_info_parts(
     info: &'s FunctionCallbackInfo,
@@ -405,6 +407,8 @@ impl<'s> FunctionCallbackArguments<'s> {
   ) -> Self {
     Self {
       info,
+      isolate: (!parts.isolate.is_null())
+        .then(|| unsafe { Isolate::from_raw_isolate_ptr(parts.isolate) }),
       data: Some(parts.data),
       length: Some(parts.length),
     }
@@ -416,9 +420,9 @@ impl<'s> FunctionCallbackArguments<'s> {
   /// not be called.
   #[inline(always)]
   pub unsafe fn get_isolate(&mut self) -> &mut Isolate {
-    unsafe {
-      &mut *(self.info.get_isolate_ptr() as *mut crate::isolate::Isolate)
-    }
+    self.isolate.get_or_insert_with(|| unsafe {
+      Isolate::from_raw_ptr(self.info.get_isolate_ptr())
+    })
   }
 
   /// For construct calls, this returns the "new.target" value.
