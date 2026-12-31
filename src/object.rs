@@ -47,6 +47,10 @@ unsafe extern "C" {
     values: *const *const Value,
     length: usize,
   ) -> *const Object;
+  fn v8__Object__Clone(
+    this: *const Object,
+    isolate: *mut RealIsolate,
+  ) -> *const Object;
   fn v8__Object__SetAccessor(
     this: *const Object,
     context: *const Context,
@@ -377,6 +381,27 @@ impl Object {
           names.len(),
         )
       })
+    }
+    .unwrap()
+  }
+
+  /// Clone this object with a fast but shallow copy. Values will point to the
+  /// same values as the original object.
+  ///
+  /// Named `clone_object` rather than `clone` so it does not shadow
+  /// [`Clone::clone`] on [`Local<Object>`].
+  ///
+  /// Panics if `self` is a [`Proxy`](crate::Proxy). V8's `Object::Clone` only
+  /// supports cloneable objects (ordinary objects, API template objects,
+  /// arrays, regexps, errors, and WebAssembly objects).
+  #[inline(always)]
+  pub fn clone_object<'s>(
+    &self,
+    scope: &PinScope<'s, '_, ()>,
+  ) -> Local<'s, Object> {
+    assert!(!self.is_proxy(), "Proxy objects cannot be cloned");
+    unsafe {
+      scope.cast_local(|sd| v8__Object__Clone(self, sd.get_isolate_ptr()))
     }
     .unwrap()
   }

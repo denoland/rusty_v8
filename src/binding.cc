@@ -1792,6 +1792,11 @@ const v8::Object* v8__Object__New__with_prototype_and_properties(
                                       length));
 }
 
+const v8::Object* v8__Object__Clone(const v8::Object& self,
+                                    v8::Isolate* isolate) {
+  return local_to_ptr(ptr_to_local(&self)->Clone(isolate));
+}
+
 const v8::Value* v8__Object__Get(const v8::Object& self,
                                  const v8::Context& context,
                                  const v8::Value& key) {
