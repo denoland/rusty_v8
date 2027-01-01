@@ -13,6 +13,8 @@ use std::ffi::CStr;
 use std::ffi::c_char;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 unsafe extern "C" {
   fn cppgc__initialize_process(platform: *mut Platform);
@@ -713,14 +715,15 @@ persistent! {
   WeakPersistent
 }
 
-/// `GcCell` is a zero-overhead memory cell that provides interior mutability
+/// `GcCell` is a lightweight memory cell that provides interior mutability
 /// for garbage collected types.
 ///
-/// Mutable access to the value inside the `GcCell` is granted by delivering
-/// proof that the caller has mutable access to the V8 Isolate (such as through
-/// a [`HandleScope`](crate::HandleScope)). This statically guarantees that
-/// access patterns follow the rules of both the garbage collector and the Rust
-/// borrow checker.
+/// Access to the value inside the `GcCell` is guarded by proof that the caller
+/// has shared or mutable access to the owning V8 `Isolate` (such as through a
+/// [`HandleScope`](crate::HandleScope)). The cell binds permanently to the
+/// first `Isolate` that accesses it and panics if later accessed from a
+/// different `Isolate`, or if accessed re-entrantly while a [`GcCell::with`]
+/// closure holds a mutable borrow.
 ///
 /// `GcCell` also implements [`Traced`], which means that it can hold other
 /// garbage collected references, like [`Member`] or [`WeakMember`]. If the
@@ -729,9 +732,19 @@ persistent! {
 /// temporary pointers ([`UnsafePtr<T>`]) on the stack in order to access nested
 /// objects in the object graph.
 pub struct GcCell<T> {
-  // Contents guarded by access to the `Isolate`.
+  // Address of the owning `Isolate`'s `IsolateLiveness` (0 while unbound,
+  // permanently bound on first access via CAS; `IsolateLiveness` addresses are
+  // never reused even after an isolate is disposed).
+  // Bit 0 is set while `GcCell::with` holds an active `&mut T` borrow,
+  // preventing re-entrant aliasing through the `&mut HandleScope` passed to
+  // the closure.
+  owner: AtomicUsize,
+  // Contents guarded by access to the owning `Isolate`.
   value: UnsafeCell<T>,
 }
+
+const _: () =
+  assert!(std::mem::align_of::<crate::isolate::IsolateLiveness>() >= 2);
 
 impl<T> std::fmt::Debug for GcCell<T> {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -740,49 +753,135 @@ impl<T> std::fmt::Debug for GcCell<T> {
 }
 
 unsafe impl<T: Send> Send for GcCell<T> {}
-unsafe impl<T: Sync> Sync for GcCell<T> {}
+// SAFETY: Once bound to an owning `Isolate` via `owner`, all accesses require
+// `&Isolate` / `&mut Isolate` for that same `!Sync` isolate, so `T` is never
+// accessed concurrently across threads. Requiring `T: Send` ensures that
+// transferring or dropping `T` via `set()` from another thread is sound.
+unsafe impl<T: Send> Sync for GcCell<T> {}
 
 impl<T> GcCell<T> {
+  const BORROWED_BIT: usize = 1;
+
   pub fn new(value: T) -> Self {
     Self {
+      owner: AtomicUsize::new(0),
       value: UnsafeCell::new(value),
     }
   }
 
-  pub fn set(&self, isolate: &mut crate::Isolate, value: T) {
-    _ = isolate;
-    unsafe {
-      // SAFETY: The `isolate` argument is proof that we have mutable access to
-      // the value.
-      *self.value.get() = value;
+  #[inline]
+  fn bind_or_check_owner(&self, isolate: &crate::Isolate) -> usize {
+    let id = isolate.global_liveness().as_ptr() as usize;
+    debug_assert!(id != 0 && (id & Self::BORROWED_BIT) == 0);
+    let state = self.owner.load(Ordering::Acquire);
+    if state == id {
+      return id;
     }
+    self.bind_or_check_owner_slow(state, id)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn bind_or_check_owner_slow(&self, state: usize, id: usize) -> usize {
+    if state == 0 {
+      match self.owner.compare_exchange(
+        0,
+        id,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+      ) {
+        Ok(_) => return id,
+        Err(cur) if cur == id => return id,
+        Err(cur) if (cur & !Self::BORROWED_BIT) == id => {
+          panic!("GcCell is already mutably borrowed via GcCell::with");
+        }
+        Err(_) => {
+          panic!(
+            "attempt to access a GcCell in an Isolate other than the one it is bound to"
+          );
+        }
+      }
+    }
+    if (state & !Self::BORROWED_BIT) == id {
+      panic!("GcCell is already mutably borrowed via GcCell::with");
+    }
+    panic!(
+      "attempt to access a GcCell in an Isolate other than the one it is bound to"
+    );
+  }
+
+  pub fn set(&self, isolate: &mut crate::Isolate, value: T) {
+    self.bind_or_check_owner(isolate);
+    let old = unsafe {
+      // SAFETY: `isolate` is proven to be the unique owning `Isolate`, we hold
+      // exclusive `&mut Isolate` access, and no `GcCell::with` borrow is active.
+      // Replacing before dropping ensures `*self.value` stays initialized even
+      // if `T::drop` panics.
+      std::mem::replace(&mut *self.value.get(), value)
+    };
+    drop(old);
   }
 }
 
 impl<T> GcCell<T> {
   pub fn get<'a>(&'a self, isolate: &'a crate::Isolate) -> &'a T {
-    _ = isolate;
+    self.bind_or_check_owner(isolate);
     unsafe {
-      // SAFETY: The `isolate` argument is proof that we have access to the
-      // value, and the returned reference binds the isolate's lifetime.
+      // SAFETY: `isolate` is proven to be the unique owning `Isolate`, no
+      // `GcCell::with` mutable borrow is active, and the returned reference
+      // binds the isolate's lifetime.
       &*self.value.get()
     }
   }
 
   pub fn get_mut<'a>(&'a self, isolate: &'a mut crate::Isolate) -> &'a mut T {
-    _ = isolate;
+    self.bind_or_check_owner(isolate);
     unsafe {
-      // SAFETY: The `isolate` argument is proof that we have mutable access to
-      // the value, and the returned reference binds the isolate's lifetime.
+      // SAFETY: `isolate` is proven to be the unique owning `Isolate`, we hold
+      // exclusive `&mut Isolate` access, no `GcCell::with` borrow is active,
+      // and the returned reference binds the isolate's lifetime.
       &mut *self.value.get()
     }
   }
 
-  pub fn with<'a, 's, R>(
-    &'a self,
-    scope: &'a mut crate::HandleScope<'s>,
-    f: impl FnOnce(&'a mut crate::HandleScope<'s>, &'a mut T) -> R,
+  pub fn with<'s, R>(
+    &self,
+    scope: &mut crate::HandleScope<'s>,
+    f: impl for<'b> FnOnce(&'b mut crate::HandleScope<'s>, &'b mut T) -> R,
   ) -> R {
+    struct BorrowGuard<'g> {
+      owner: &'g AtomicUsize,
+      id: usize,
+    }
+    impl Drop for BorrowGuard<'_> {
+      fn drop(&mut self) {
+        self.owner.store(self.id, Ordering::Release);
+      }
+    }
+
+    let isolate_ptr = unsafe {
+      // SAFETY: `HandleScope` always holds a valid non-null isolate pointer.
+      NonNull::new_unchecked(crate::scope::GetIsolate::get_isolate_ptr(scope))
+    };
+    let isolate = unsafe { crate::Isolate::from_raw_ref(&isolate_ptr) };
+    let id = self.bind_or_check_owner(isolate);
+    self
+      .owner
+      .compare_exchange(
+        id,
+        id | Self::BORROWED_BIT,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+      )
+      .expect("GcCell is already mutably borrowed via GcCell::with");
+    let _guard = BorrowGuard {
+      owner: &self.owner,
+      id,
+    };
+    // SAFETY: `scope` is proven to be the unique owning `Isolate` with
+    // exclusive mutable access, `BORROWED_BIT` rejects any re-entrant access
+    // while `f` executes, and the higher-ranked lifetime prevents `scope` or
+    // `&mut T` from escaping the closure.
     f(scope, unsafe { &mut *self.value.get() })
   }
 }
