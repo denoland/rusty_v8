@@ -1296,21 +1296,51 @@ pub enum ValueViewData<'s> {
 
 /// Returns a view onto a string's contents.
 ///
-/// WARNING: This does not copy the string's contents, and will therefore be
-/// invalidated if the GC can move the string while the ValueView is alive. It
-/// is therefore required that no GC or allocation can happen while there is an
-/// active ValueView. This requirement may be relaxed in the future.
+/// This does not copy the string's contents; instead it borrows the
+/// [`Isolate`] mutably for its entire lifetime so that no GC, allocation, or
+/// overlapping `ValueView` can invalidate the backing string data while the
+/// view (or any slice returned from it) is alive.
 ///
 /// V8 strings are either encoded as one-byte or two-bytes per character.
+///
+/// ```no_run
+/// # fn test<'s>(scope: &mut v8::PinScope<'s, '_>, s: v8::Local<'s, v8::String>) {
+/// let view = v8::ValueView::new(scope, s);
+/// let _data = view.data();
+/// drop(view);
+/// // Safe once `view` is dropped and releases its borrow of `scope`.
+/// scope.low_memory_notification();
+/// # }
+/// ```
+///
+/// ```compile_fail,E0499
+/// # fn test<'s>(scope: &mut v8::PinScope<'s, '_>, s: v8::Local<'s, v8::String>) {
+/// let view = v8::ValueView::new(scope, s);
+/// let _data = view.data();
+/// // Cannot trigger GC while `view` borrows `scope`.
+/// scope.low_memory_notification();
+/// drop(view);
+/// # }
+/// ```
+///
+/// ```compile_fail,E0277
+/// # fn assert_send<T: Send>() {}
+/// assert_send::<v8::ValueView<'_>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// # fn assert_sync<T: Sync>() {}
+/// assert_sync::<v8::ValueView<'_>>();
+/// ```
 #[repr(C)]
 pub struct ValueView<'s>(
   [u8; crate::binding::v8__String__ValueView_SIZE],
-  PhantomData<&'s ()>,
+  PhantomData<&'s mut Isolate>,
 );
 
 impl<'s> ValueView<'s> {
   #[inline(always)]
-  pub fn new(isolate: &mut Isolate, string: Local<'s, String>) -> Self {
+  pub fn new(isolate: &'s mut Isolate, string: Local<'s, String>) -> Self {
     crate::handle::assert_locals_in_isolate(isolate);
     // SAFETY: Local<'s, String> guarantees the V8 string is rooted in a
     // HandleScope that lives for at least 's.  Deref on Local erases the
@@ -1324,12 +1354,12 @@ impl<'s> ValueView<'s> {
   /// # Safety
   ///
   /// The caller must ensure that `string` is a valid V8 string that
-  /// remains alive for at least `'s`. In practice this means the
-  /// string must be reachable from a handle scope that outlives the
-  /// returned `ValueView`.
+  /// remains alive for at least `'s`, and that no GC, allocation, or
+  /// out-of-order `ValueView` drop occurs on `isolate` while the returned
+  /// `ValueView` is alive.
   #[inline(always)]
   pub(crate) unsafe fn new_from_ref(
-    isolate: &Isolate,
+    isolate: &'s Isolate,
     string: &'s String,
   ) -> Self {
     let mut v = std::mem::MaybeUninit::uninit();
