@@ -386,3 +386,122 @@ fn cppgc_cell() {
     }
   }
 }
+
+#[test]
+fn cppgc_cell_rejects_cross_isolate_access() {
+  let _guard = setup::sequential_test();
+
+  let iso_a = v8::Isolate::new(v8::CreateParams::default());
+  let mut iso_b = v8::Isolate::new(v8::CreateParams::default());
+
+  let cell = GcCell::new(String::from("owned by isolate A, heap allocated"));
+  // Bind to `iso_a` and keep a shared reference alive across the cross-isolate
+  // mutation attempts (this used to trigger a heap-use-after-free under ASAN).
+  let borrowed: &String = cell.get(&iso_a);
+
+  let set_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    cell.set(&mut iso_b, String::from("clobbered by isolate B"));
+  }));
+  let set_msg = set_res.expect_err("cross-isolate set() must panic");
+  assert_eq!(
+    set_msg.downcast_ref::<&str>().copied(),
+    Some(
+      "attempt to access a GcCell in an Isolate other than the one it is bound to"
+    )
+  );
+
+  let get_mut_res =
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let _ = cell.get_mut(&mut iso_b);
+    }));
+  let get_mut_msg =
+    get_mut_res.expect_err("cross-isolate get_mut() must panic");
+  assert_eq!(
+    get_mut_msg.downcast_ref::<&str>().copied(),
+    Some(
+      "attempt to access a GcCell in an Isolate other than the one it is bound to"
+    )
+  );
+
+  let get_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let _ = cell.get(&iso_b);
+  }));
+  let get_msg = get_res.expect_err("cross-isolate get() must panic");
+  assert_eq!(
+    get_msg.downcast_ref::<&str>().copied(),
+    Some(
+      "attempt to access a GcCell in an Isolate other than the one it is bound to"
+    )
+  );
+
+  assert_eq!(borrowed.as_str(), "owned by isolate A, heap allocated");
+
+  // Drop in reverse order of creation (iso_b before iso_a).
+  drop(iso_b);
+  drop(iso_a);
+}
+
+#[test]
+fn cppgc_cell_rejects_cross_thread_cross_isolate_access() {
+  let _guard = setup::sequential_test();
+
+  // `GcCell<T>: Sync` requires `T: Send` (like `Mutex<T>`), so `Send + !Sync`
+  // types such as `Cell<i32>` are `Sync` inside `GcCell`.
+  fn assert_sync<T: Sync>() {}
+  assert_sync::<GcCell<std::cell::Cell<i32>>>();
+
+  let iso_a = v8::Isolate::new(v8::CreateParams::default());
+  let cell = GcCell::new(String::from("owned by isolate A across threads"));
+  let borrowed: &String = cell.get(&iso_a);
+
+  std::thread::scope(|s| {
+    s.spawn(|| {
+      let mut iso_b = v8::Isolate::new(v8::CreateParams::default());
+      let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cell.set(&mut iso_b, String::from("clobbered from another thread"));
+      }));
+      assert!(res.is_err(), "cross-thread cross-isolate set() must panic");
+    });
+  });
+
+  assert_eq!(borrowed.as_str(), "owned by isolate A across threads");
+}
+
+#[test]
+fn cppgc_cell_set_is_unwind_safe_on_panicking_drop() {
+  let _guard = setup::sequential_test();
+
+  struct PanicOnDrop {
+    value: String,
+    should_panic: bool,
+  }
+  impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+      if self.should_panic {
+        panic!("drop panic");
+      }
+    }
+  }
+
+  let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+  let cell = GcCell::new(PanicOnDrop {
+    value: String::from("initial"),
+    should_panic: true,
+  });
+  assert_eq!(cell.get(&isolate).value.as_str(), "initial");
+
+  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    cell.set(
+      &mut isolate,
+      PanicOnDrop {
+        value: String::from("replacement"),
+        should_panic: false,
+      },
+    );
+  }));
+  assert!(res.is_err(), "panicking Drop should propagate");
+
+  // Even after `old`'s Drop panicked, the cell holds the valid replacement
+  // instead of a dropped value.
+  assert_eq!(cell.get(&isolate).value.as_str(), "replacement");
+}
