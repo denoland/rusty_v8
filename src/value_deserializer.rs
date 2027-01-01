@@ -437,21 +437,48 @@ impl ValueDeserializerHelper for ValueDeserializer<'_> {
 
 /// ValueDeserializer is a stack object used as entry-point for an owned and
 /// pinned heap object ValueDeserializerHeap.
-/// The 'a lifetime is the lifetime of the ValueDeserializerImpl implementation.
-/// The 's lifetime is the lifetime of the HandleScope which is used to retrieve
-/// a Local<'s, Context> for the CallbackScopes
+///
+/// The `'a` lifetime bounds both the [`ValueDeserializerImpl`] delegate and the
+/// input byte slice passed to [`ValueDeserializer::new`], ensuring the input
+/// buffer remains alive for as long as V8's `ValueDeserializer` holds pointers
+/// into it.
+///
+/// ```no_run
+/// # use v8::ValueDeserializerHelper;
+/// # struct D;
+/// # impl v8::ValueDeserializerImpl for D {}
+/// # fn test<'s>(scope: &mut v8::PinScope<'s, '_>, ctx: v8::Local<'s, v8::Context>, buf: Vec<u8>) {
+/// let deser = v8::ValueDeserializer::new(scope, Box::new(D), &buf);
+/// let _ = deser.read_header(ctx);
+/// drop(deser);
+/// drop(buf);
+/// # }
+/// ```
+///
+/// ```compile_fail,E0505
+/// # use v8::ValueDeserializerHelper;
+/// # struct D;
+/// # impl v8::ValueDeserializerImpl for D {}
+/// # fn test<'s>(scope: &mut v8::PinScope<'s, '_>, ctx: v8::Local<'s, v8::Context>, buf: Vec<u8>) {
+/// let deser = v8::ValueDeserializer::new(scope, Box::new(D), &buf);
+/// // Cannot drop `buf` while `deser` still borrows it.
+/// drop(buf);
+/// let _ = deser.read_header(ctx);
+/// # }
+/// ```
 pub struct ValueDeserializer<'a> {
   value_deserializer_heap: Pin<Box<ValueDeserializerHeap<'a>>>,
-  // ValueDeserializerHeap is already !Send and !Sync
-  // but this is just making it explicit
-  _phantom: std::marker::PhantomData<*mut ()>,
+  // ValueDeserializerHeap is already !Send and !Sync, but this makes it
+  // explicit; `&'a [u8]` binds the deserializer's lifetime to the input slice
+  // that V8's `ValueDeserializer` keeps raw pointers into.
+  _phantom: std::marker::PhantomData<(*mut (), &'a [u8])>,
 }
 
 impl<'a> ValueDeserializer<'a> {
   pub fn new<'s, 'i, D: ValueDeserializerImpl + 'a>(
     scope: &PinScope<'s, 'i>,
     value_deserializer_impl: Box<D>,
-    data: &[u8],
+    data: &'a [u8],
   ) -> Self {
     let context = scope.get_current_context();
     // create dummy ValueDeserializerHeap and move to heap + pin to address
