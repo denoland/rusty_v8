@@ -9706,7 +9706,7 @@ impl<'a> Custom1Value<'a> {
 
   fn deserializer<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
-    data: &[u8],
+    data: &'a [u8],
     array_buffers: &'a mut ArrayBuffers,
   ) -> v8::ValueDeserializer<'a> {
     let array_buffers = RefCell::new(array_buffers);
@@ -10137,7 +10137,7 @@ impl Custom3Value {
 
   fn deserializer<'i>(
     scope: &mut v8::PinScope<'_, 'i>,
-    data: &[u8],
+    data: &'i [u8],
   ) -> v8::ValueDeserializer<'i> {
     v8::ValueDeserializer::new(scope, Box::new(Self {}), data)
   }
